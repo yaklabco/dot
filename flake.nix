@@ -37,7 +37,7 @@
 
             src = self;
 
-            vendorHash = "sha256-IHnitXddgagFpk0dK85hbZyqdIlXkndjgB7r/a1X5iY=";
+            vendorHash = "sha256-PLnSZip+KeIEqUvV6tigRYL0Wpxvj91mo9ua3AL18JQ=";
 
             subPackages = [ "cmd/dot" ];
 

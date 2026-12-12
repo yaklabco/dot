@@ -14,20 +14,22 @@ import (
 
 // Executor executes validated plans with transaction safety.
 type Executor struct {
-	fs          domain.FS
-	log         domain.Logger
-	tracer      domain.Tracer
-	checkpoint  CheckpointStore
-	concurrency int
+	relativeLinks bool
+	fs            domain.FS
+	log           domain.Logger
+	tracer        domain.Tracer
+	checkpoint    CheckpointStore
+	concurrency   int
 }
 
 // Opts configures executor creation.
 type Opts struct {
-	FS         domain.FS
-	Logger     domain.Logger
-	Tracer     domain.Tracer
-	Metrics    domain.Metrics
-	Checkpoint CheckpointStore
+	RelativeLinks bool
+	FS            domain.FS
+	Logger        domain.Logger
+	Tracer        domain.Tracer
+	Metrics       domain.Metrics
+	Checkpoint    CheckpointStore
 	// Concurrency limits the number of concurrent operations within a batch.
 	// If zero, defaults to runtime.NumCPU().
 	// If negative, no limit is applied (all operations in batch run concurrently).
@@ -38,21 +40,37 @@ type Opts struct {
 // If no checkpoint store is provided, a memory-based store is used.
 // For metrics collection, wrap the returned executor with NewInstrumented().
 func New(opts Opts) *Executor {
+	if opts.Tracer == nil {
+		opts.Tracer = domain.NewNoopTracer()
+	}
 	if opts.Checkpoint == nil {
 		opts.Checkpoint = NewMemoryCheckpointStore()
 	}
 
 	return &Executor{
-		fs:          opts.FS,
-		log:         opts.Logger,
-		tracer:      opts.Tracer,
-		checkpoint:  opts.Checkpoint,
-		concurrency: opts.Concurrency,
+		relativeLinks: opts.RelativeLinks,
+		fs:            opts.FS,
+		log:           opts.Logger,
+		tracer:        opts.Tracer,
+		checkpoint:    opts.Checkpoint,
+		concurrency:   opts.Concurrency,
 	}
+}
+
+// WithRelativeLinks copies the executor with a link mode for this installation.
+func (e Executor) WithRelativeLinks(relative bool) *Executor {
+	e.relativeLinks = relative
+	return &e
 }
 
 // Execute executes a plan with two-phase commit and automatic rollback on failure.
 func (e *Executor) Execute(ctx context.Context, plan domain.Plan) domain.Result[ExecutionResult] {
+	return e.ExecuteWithCommit(ctx, plan, nil)
+}
+
+// ExecuteWithCommit retains the rollback checkpoint until commit succeeds.
+// The callback must publish its changes atomically, e.g. by renaming a file.
+func (e *Executor) ExecuteWithCommit(ctx context.Context, plan domain.Plan, commit func() error) domain.Result[ExecutionResult] {
 	ctx, span := e.tracer.Start(ctx, "executor.Execute")
 	defer span.End()
 
@@ -86,17 +104,16 @@ func (e *Executor) Execute(ctx context.Context, plan domain.Plan) domain.Result[
 		result = e.executeSequential(ctx, plan, checkpoint)
 	}
 
+	if commit != nil && result.Success() && len(result.Errors) == 0 {
+		if err := commit(); err != nil {
+			result.Errors = append(result.Errors, err)
+		}
+	}
+
 	// Check if execution was cancelled or failed
 	if len(result.Failed) > 0 || len(result.Errors) > 0 {
-		// Check if cancellation occurred
-		var isCancelled bool
-		for _, err := range result.Errors {
-			var cancelErr domain.ErrExecutionCancelled
-			if errors.As(err, &cancelErr) {
-				isCancelled = true
-				break
-			}
-		}
+		var cancelErr domain.ErrExecutionCancelled
+		isCancelled := errors.As(errors.Join(result.Errors...), &cancelErr)
 
 		// Perform rollback if operations were executed. rollback detaches
 		// from cancellation internally, so executed operations are reverted
@@ -113,13 +130,7 @@ func (e *Executor) Execute(ctx context.Context, plan domain.Plan) domain.Result[
 
 		// Return appropriate error
 		if isCancelled {
-			// Cancellation error takes precedence
-			for _, err := range result.Errors {
-				var cancelErr domain.ErrExecutionCancelled
-				if errors.As(err, &cancelErr) {
-					return domain.Err[ExecutionResult](cancelErr)
-				}
-			}
+			return domain.Err[ExecutionResult](cancelErr)
 		}
 
 		// Return execution failure
@@ -142,6 +153,11 @@ func (e *Executor) Execute(ctx context.Context, plan domain.Plan) domain.Result[
 	e.log.Info(ctx, "execution_complete", "operations", len(result.Executed))
 
 	return domain.Ok(result)
+}
+
+// Preflight checks exactly the preconditions used by execution, without writing.
+func (e *Executor) Preflight(ctx context.Context, plan domain.Plan) error {
+	return e.prepare(ctx, plan)
 }
 
 // prepare validates all operations and checks preconditions.
@@ -381,6 +397,13 @@ func (e *Executor) checkFileMovePreconditionsWithPending(ctx context.Context, op
 }
 
 // executeSequential executes operations sequentially, stopping on first failure.
+func (e *Executor) executeOperation(ctx context.Context, op domain.Operation) error {
+	if link, ok := op.(domain.LinkCreate); ok && e.relativeLinks {
+		return link.ExecuteRelative(ctx, e.fs)
+	}
+	return op.Execute(ctx, e.fs)
+}
+
 func (e *Executor) executeSequential(ctx context.Context, plan domain.Plan, checkpoint *Checkpoint) ExecutionResult {
 	result := ExecutionResult{
 		Executed:   []domain.OperationID{},
@@ -413,7 +436,7 @@ func (e *Executor) executeSequential(ctx context.Context, plan domain.Plan, chec
 			"op_id", opID,
 			"op_kind", op.Kind())
 
-		if err := op.Execute(ctx, e.fs); err != nil {
+		if err := e.executeOperation(ctx, op); err != nil {
 			e.log.Error(ctx, "operation_failed", "op_id", opID, "error", err)
 			result.Failed = append(result.Failed, opID)
 			result.Errors = append(result.Errors, err)
@@ -552,7 +575,7 @@ func (e *Executor) executeBatch(ctx context.Context, batch []domain.Operation, c
 
 		e.log.Debug(ctx, "executing_operation", "op_id", opID, "op_kind", op.Kind())
 
-		if err := op.Execute(ctx, e.fs); err != nil {
+		if err := e.executeOperation(ctx, op); err != nil {
 			e.log.Error(ctx, "operation_failed", "op_id", opID, "error", err)
 			result.Failed = append(result.Failed, opID)
 			result.Errors = append(result.Errors, err)
@@ -594,7 +617,7 @@ func (e *Executor) executeBatch(ctx context.Context, batch []domain.Operation, c
 				"op_id", opID,
 				"op_kind", operation.Kind())
 
-			err := operation.Execute(ctx, e.fs)
+			err := e.executeOperation(ctx, operation)
 			resultCh <- opResult{id: opID, err: err}
 		}(op)
 	}

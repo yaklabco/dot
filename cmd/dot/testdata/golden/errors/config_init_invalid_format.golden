@@ -1,1 +1,1 @@
-Error: write config file: marshal config: unsupported format: invalid (supported: yaml, json, toml)
+Error: invalid --format "invalid", use yaml, json or toml

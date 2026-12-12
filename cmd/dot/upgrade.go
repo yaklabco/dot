@@ -1,14 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io"
+	"net/url"
 	"os/exec"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/yaklabco/dot/internal/cli/output"
-	"github.com/yaklabco/dot/internal/cli/render"
+	"github.com/yaklabco/dot/internal/cli/terminal"
+	"github.com/yaklabco/dot/internal/updater"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -19,12 +21,13 @@ func newUpgradeCommand(version string) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "upgrade",
+		Args:  argsWithUsage(cobra.NoArgs),
 		Short: "Upgrade dot to the latest version",
 		Long: `Upgrade dot to the latest version using the configured package manager.
 
-The upgrade command checks for new versions on GitHub and uses your system's
-package manager to perform the upgrade. If no package manager is configured,
-it will provide instructions for manual upgrade.
+Check GitHub for a new release. Preview the exact command with --dry-run.
+Automatic detection and Pacman show manual instructions only. To run a
+package manager, configure the one that installed this copy of dot.
 
 Configuration (in ~/.config/dot/config.yaml):
   update:
@@ -40,7 +43,7 @@ Configuration (in ~/.config/dot/config.yaml):
   # Skip confirmation prompt
   dot upgrade --yes`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUpgrade(version, yes, checkOnly)
+			return runUpgrade(cmd, version, yes, checkOnly)
 		},
 	}
 
@@ -50,159 +53,133 @@ Configuration (in ~/.config/dot/config.yaml):
 	return cmd
 }
 
-// runUpgrade handles the upgrade command execution.
-func runUpgrade(currentVersion string, yes, checkOnly bool) error {
-	// Load configuration
-	cfg, err := loadConfig()
+// checkRelease is the network boundary for explicit upgrades.
+var checkRelease = func(cfg *dot.ExtendedConfig, version string) (*dot.GitHubRelease, bool, error) {
+	return updater.NewVersionCheckerWithConfig(cfg.Update.Repository, &cfg.Network).CheckForUpdate(version, cfg.Update.IncludePrerelease)
+}
+
+// runUpgrade resolves and displays a complete plan before handling confirmation.
+func runUpgrade(cmd *cobra.Command, currentVersion string, yes, checkOnly bool) error {
+	resolved, err := commandSettings(cmd)
 	if err != nil {
-		cfg = dot.DefaultExtendedConfig()
-	}
-
-	fmt.Println("Checking for updates...")
-
-	// Check for updates
-	checker := dot.NewVersionChecker(cfg.Update.Repository)
-	latestRelease, hasUpdate, err := checker.CheckForUpdate(currentVersion, cfg.Update.IncludePrerelease)
-	if err != nil {
-		return fmt.Errorf("check for updates: %w", err)
-	}
-
-	colorize := shouldUseColor()
-	c := render.NewColorizer(colorize)
-
-	if !hasUpdate {
-		fmt.Printf("%s You are already running the latest version (%s)\n",
-			c.Success("✓"), currentVersion)
-		return nil
-	}
-
-	// Display update information
-	displayUpdateInfo(currentVersion, latestRelease)
-
-	if checkOnly {
-		fmt.Printf("Run %s to upgrade.\n", c.Accent("dot upgrade"))
-		return nil
-	}
-
-	// Resolve package manager
-	pkgMgr, err := dot.ResolvePackageManager(cfg.Update.PackageManager)
-	if err != nil {
-		return fmt.Errorf("resolve package manager: %w", err)
-	}
-
-	// Handle manual upgrade
-	if pkgMgr.Name() == "manual" {
-		displayManualInstructions(latestRelease.HTMLURL)
-		return nil
-	}
-
-	// Validate package manager before proceeding
-	if err := pkgMgr.Validate(); err != nil {
-		return fmt.Errorf("package manager validation failed: %w", err)
-	}
-
-	// Show upgrade command
-	cmd := pkgMgr.UpgradeCommand()
-	fmt.Printf("Package manager: %s\n", c.Accent(pkgMgr.Name()))
-	fmt.Printf("Upgrade command: %s\n\n", c.Dim(strings.Join(cmd, " ")))
-
-	// Confirm upgrade
-	if !yes && !confirmUpgrade() {
-		fmt.Println("Upgrade cancelled.")
-		return nil
-	}
-
-	// Execute upgrade
-	fmt.Printf("\n%s Upgrading...\n\n", c.Info("→"))
-	if err := executeUpgradeCommand(cmd); err != nil {
 		return err
 	}
-
-	// Create formatter for output
-	formatter := output.NewFormatter(os.Stdout, colorize)
-	colorizer := render.NewColorizer(colorize)
-
-	fmt.Fprintln(os.Stdout)
-	formatter.SuccessSimple("Upgrade completed")
-	fmt.Fprintf(os.Stdout, "Run %s to verify the new version.\n", colorizer.Accent("dot --version"))
-	formatter.BlankLine()
-
-	return nil
-}
-
-// loadConfig loads the configuration from the config file.
-func loadConfig() (*dot.ExtendedConfig, error) {
-	configPath := getConfigFilePath()
-	loader := dot.NewConfigLoader("dot", configPath)
-	return loader.LoadWithEnv()
-}
-
-// displayUpdateInfo shows update information and release notes.
-func displayUpdateInfo(currentVersion string, release *dot.GitHubRelease) {
-	colorize := shouldUseColor()
-	c := render.NewColorizer(colorize)
-
-	fmt.Printf("\n%s A new version is available!\n\n", c.Info("ℹ"))
-	fmt.Printf("  Current version:  %s\n", c.Accent(currentVersion))
-	fmt.Printf("  Latest version:   %s\n", c.Accent(release.TagName))
-	fmt.Printf("  Release URL:      %s\n\n", c.Dim(release.HTMLURL))
-
-	if release.Body == "" {
-		return
+	cfg := resolved.cfg
+	out := cmd.OutOrStdout()
+	if mutationQuiet(cmd) && !checkOnly && !cfg.Operations.DryRun {
+		out = io.Discard
 	}
+	release, available, err := checkRelease(cfg, currentVersion)
+	if err != nil {
+		return releaseFailure(err, GetCLIFlags().verbose > 0)
+	}
+	if !available {
+		fmt.Fprintf(out, "You are already running the latest version (%s)\n", currentVersion)
+		return nil
+	}
+	showRelease(out, currentVersion, release)
+	if checkOnly {
+		fmt.Fprintln(out, "Run dot upgrade to upgrade.")
+		return nil
+	}
+	return upgradeWithManager(cmd, out, cfg, release.HTMLURL, yes)
+}
 
-	fmt.Println(c.Bold("Release Notes:"))
-	lines := strings.Split(release.Body, "\n")
-	maxLines := 10
-	if len(lines) > maxLines {
-		for i := 0; i < maxLines; i++ {
-			fmt.Printf("  %s\n", c.Dim(lines[i]))
+func releaseFailure(err error, verbose bool) error {
+	var networkErr *url.Error
+	message := "The release service returned an unexpected response. Check update.repository and try again later"
+	switch {
+	case errors.Is(err, updater.ErrDevelopmentVersion):
+		message = "Update checks require a release version. Rebuild this development build from source or install a published release"
+	case errors.Is(err, updater.ErrNoRelease):
+		message = "No matching release was found. Check update.repository and update.include_prerelease"
+	case errors.As(err, &networkErr):
+		message = "Could not reach the release service. Check your connection or proxy and try again"
+	}
+	if verbose {
+		return fmt.Errorf("%s: %w", message, err)
+	}
+	return errors.New(message)
+}
+
+func showRelease(out io.Writer, currentVersion string, release *dot.GitHubRelease) {
+	fmt.Fprintf(out, "A new version is available!\nCurrent version: %s\nLatest version: %s\nRelease URL: %s\n", currentVersion, release.TagName, release.HTMLURL)
+	if release.Body != "" {
+		fmt.Fprintln(out, "Release Notes:")
+		for i, line := range strings.Split(release.Body, "\n") {
+			if i == 10 {
+				fmt.Fprintln(out, "  ...")
+				break
+			}
+			fmt.Fprintf(out, "  %s\n", line)
 		}
-		fmt.Printf("  %s\n\n", c.Dim("..."))
-	} else {
-		for _, line := range lines {
-			fmt.Printf("  %s\n", c.Dim(line))
-		}
-		fmt.Println()
 	}
 }
 
-// displayManualInstructions shows manual upgrade instructions.
-func displayManualInstructions(releaseURL string) {
-	colorize := shouldUseColor()
-	c := render.NewColorizer(colorize)
-
-	fmt.Println(c.Bold("Manual Upgrade Instructions:"))
-	fmt.Printf("\n  Visit the release page to download the latest version:\n")
-	fmt.Printf("  %s\n\n", c.Accent(releaseURL))
+func upgradeWithManager(cmd *cobra.Command, out io.Writer, cfg *dot.ExtendedConfig, releaseURL string, yes bool) error {
+	mgr, err := dot.ResolvePackageManager(cfg.Update.PackageManager)
+	if err != nil {
+		return fmt.Errorf("%w. Install manually from %s", err, releaseURL)
+	}
+	if err := mgr.Validate(); err != nil {
+		return fmt.Errorf("package manager validation failed: %w", err)
+	}
+	if mgr.Name() == "manual" {
+		fmt.Fprintf(cmd.OutOrStdout(), "Download and install dot manually from %s\n", releaseURL)
+		return nil
+	}
+	argv := mgr.UpgradeCommand()
+	var scope string
+	switch mgr.Name() {
+	case "pacman":
+		scope = "This command refreshes package databases and performs a full system upgrade as root."
+	case "brew":
+		scope = "Homebrew may also update dependencies."
+	default:
+		scope = "This command runs as root and may also update dependencies."
+	}
+	plan := fmt.Sprintf("Package manager: %s\nUpgrade command: %s\n%s\n", mgr.Name(), strings.Join(argv, " "), scope)
+	// An available executable does not establish ownership of the dot binary.
+	// A full system upgrade likewise requires an independent manual decision.
+	if cfg.Update.PackageManager == "auto" || mgr.Name() == "pacman" {
+		fmt.Fprint(cmd.OutOrStdout(), plan)
+		fmt.Fprintf(cmd.OutOrStdout(), "Verify that %s installed this copy of dot before running the command manually. Download the release at %s\n", mgr.Name(), releaseURL)
+		return nil
+	}
+	if cfg.Operations.DryRun {
+		fmt.Fprint(out, plan, "Dry run. No package manager was run.\n")
+		return nil
+	}
+	if yes {
+		fmt.Fprint(out, plan)
+	} else if GetCLIFlags().batch {
+		return fmt.Errorf("upgrade requires --yes in batch mode. Use --dry-run to inspect the command")
+	} else if !confirmUpgrade(cmd, plan) {
+		fmt.Fprintln(out, "Upgrade cancelled.")
+		return nil
+	}
+	return executeUpgrade(cmd, out, argv, mgr.Name(), releaseURL)
 }
 
-// confirmUpgrade prompts the user for upgrade confirmation.
-func confirmUpgrade() bool {
-	fmt.Printf("Do you want to upgrade now? [y/N]: ")
-	var response string
-	fmt.Scanln(&response)
-	response = strings.ToLower(strings.TrimSpace(response))
-	return response == "y" || response == "yes"
+func confirmUpgrade(cmd *cobra.Command, plan string) bool {
+	fmt.Fprint(cmd.ErrOrStderr(), plan, "Verify this manager installed dot. Continue? [y/N] ")
+	input, cleanup := terminal.InterruptibleInput(cmd.Context(), cmd.InOrStdin())
+	defer cleanup()
+	var reply string
+	_, err := fmt.Fscanln(input, &reply)
+	return err == nil && (strings.EqualFold(reply, "y") || strings.EqualFold(reply, "yes"))
 }
 
-// executeUpgradeCommand executes the upgrade command directly without shell invocation.
-func executeUpgradeCommand(cmd []string) error {
-	if len(cmd) == 0 {
-		return fmt.Errorf("empty upgrade command")
+func executeUpgrade(cmd *cobra.Command, out io.Writer, argv []string, manager, releaseURL string) error {
+	// #nosec G204 -- only fixed command arrays from validated package managers.
+	upgrade := exec.CommandContext(cmd.Context(), argv[0], argv[1:]...)
+	upgrade.Stdout, upgrade.Stderr = out, cmd.ErrOrStderr()
+	if !GetCLIFlags().batch {
+		upgrade.Stdin = cmd.InOrStdin()
 	}
-
-	// Execute command directly (no shell invocation)
-	// Command comes from trusted PackageManager interface, not user input
-	// #nosec G204 -- Command source is PackageManager interface, not user-controlled
-	upgradeCmd := exec.Command(cmd[0], cmd[1:]...)
-	upgradeCmd.Stdout = os.Stdout
-	upgradeCmd.Stderr = os.Stderr
-	upgradeCmd.Stdin = os.Stdin
-
-	if err := upgradeCmd.Run(); err != nil {
-		return fmt.Errorf("upgrade failed: %w", err)
+	if err := upgrade.Run(); err != nil {
+		return fmt.Errorf("%s upgrade failed: %w. Check the package manager output or install from %s", manager, err, releaseURL)
 	}
-
+	fmt.Fprintln(out, "Upgrade completed. Run dot --version to verify.")
 	return nil
 }

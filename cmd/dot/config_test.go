@@ -21,7 +21,7 @@ func TestConfigCommand_Init(t *testing.T) {
 	defer os.Unsetenv("DOT_CONFIG")
 
 	// Run init
-	err := runConfigInit(false, "yaml")
+	err := runConfigInit(newConfigInitCommand(), false, "yaml")
 	require.NoError(t, err)
 
 	// Verify file was created
@@ -109,16 +109,16 @@ func TestConfigCommand_InitForce(t *testing.T) {
 	defer os.Unsetenv("DOT_CONFIG")
 
 	// Create initial config
-	err := runConfigInit(false, "yaml")
+	err := runConfigInit(newConfigInitCommand(), false, "yaml")
 	require.NoError(t, err)
 
 	// Try to init again without force - should fail
-	err = runConfigInit(false, "yaml")
+	err = runConfigInit(newConfigInitCommand(), false, "yaml")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "already exists")
 
 	// Init with force - should succeed
-	err = runConfigInit(true, "yaml")
+	err = runConfigInit(newConfigInitCommand(), true, "yaml")
 	assert.NoError(t, err)
 }
 
@@ -169,7 +169,7 @@ func TestConfigCommand_Set(t *testing.T) {
 	require.NoError(t, err)
 
 	// Set a value
-	err = runConfigSet("directories.package", "/new/dotfiles")
+	err = runConfigSet(newConfigSetCommand(), "directories.package", "/new/dotfiles")
 	require.NoError(t, err)
 
 	// Verify value was set
@@ -187,7 +187,7 @@ func TestConfigCommand_Path(t *testing.T) {
 	defer os.Unsetenv("DOT_CONFIG")
 
 	// Should not error even if file doesn't exist
-	err := runConfigPath()
+	err := runConfigPath(newConfigPathCommand())
 	assert.NoError(t, err)
 }
 
@@ -352,7 +352,7 @@ func TestConfigSet_DotfilePackageNameMapping(t *testing.T) {
 	require.NoError(t, err)
 
 	// Set package_name_mapping to false
-	err = runConfigSet("dotfile.package_name_mapping", "false")
+	err = runConfigSet(newConfigSetCommand(), "dotfile.package_name_mapping", "false")
 	require.NoError(t, err)
 
 	// Verify value was set
@@ -398,11 +398,10 @@ func TestConfigSetCommand_Completion(t *testing.T) {
 	// Should use NoFileComp directive
 	assert.Equal(t, 4, int(directive))
 
-	// Test completion for second argument (value) - should not suggest anything
+	// Test completion for second argument (value) - finite choices come from the config schema
 	completions, directive = cmd.ValidArgsFunction(cmd, []string{"logging.level"}, "")
 
-	// Should return no completions for value
-	assert.Empty(t, completions)
+	assert.ElementsMatch(t, []string{"DEBUG", "INFO", "WARN", "ERROR"}, completions)
 	assert.Equal(t, 4, int(directive)) // NoFileComp
 }
 
@@ -449,202 +448,6 @@ func TestFormatSlice(t *testing.T) {
 			assert.Contains(t, result, tt.expected)
 		})
 	}
-}
-
-func TestRenderDirectoriesSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Directories: config.DirectoriesConfig{
-			Package:  "/home/user/.dotfiles",
-			Target:   "/home/user",
-			Manifest: "/home/user/.config/dot/manifest.json",
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderDirectoriesSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Directories")
-	assert.Contains(t, output, "/home/user/.dotfiles")
-	assert.Contains(t, output, "/home/user")
-	assert.Contains(t, output, "manifest.json")
-}
-
-func TestRenderLoggingSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Logging: config.LoggingConfig{
-			Level:       "INFO",
-			Format:      "text",
-			Destination: "stderr",
-			File:        "/tmp/dot.log",
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderLoggingSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Logging")
-	assert.Contains(t, output, "INFO")
-	assert.Contains(t, output, "text")
-	assert.Contains(t, output, "stderr")
-	assert.Contains(t, output, "/tmp/dot.log")
-}
-
-func TestRenderSymlinksSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Symlinks: config.SymlinksConfig{
-			Mode:         "flat",
-			Folding:      true,
-			Overwrite:    false,
-			Backup:       true,
-			BackupSuffix: ".bak",
-			BackupDir:    "/tmp/backups",
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderSymlinksSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Symlinks")
-	assert.Contains(t, output, "flat")
-	assert.Contains(t, output, "true")
-	assert.Contains(t, output, ".bak")
-	assert.Contains(t, output, "/tmp/backups")
-}
-
-func TestRenderIgnoreSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Ignore: config.IgnoreConfig{
-			UseDefaults: true,
-			Patterns:    []string{"*.log", "*.tmp"},
-			Overrides:   []string{"!important.log"},
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderIgnoreSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Ignore")
-	assert.Contains(t, output, "*.log")
-	assert.Contains(t, output, "*.tmp")
-	assert.Contains(t, output, "!important.log")
-}
-
-func TestRenderDotfileSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Dotfile: config.DotfileConfig{
-			Translate:          true,
-			Prefix:             "dot-",
-			PackageNameMapping: false,
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderDotfileSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Dotfile")
-	assert.Contains(t, output, "dot-")
-	assert.Contains(t, output, "true")
-	assert.Contains(t, output, "false")
-}
-
-func TestRenderOutputSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Output: config.OutputConfig{
-			Format:    "text",
-			Color:     "auto",
-			Progress:  true,
-			Verbosity: 2,
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderOutputSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Output")
-	assert.Contains(t, output, "text")
-	assert.Contains(t, output, "auto")
-	assert.Contains(t, output, "2")
-}
-
-func TestRenderOperationsSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Operations: config.OperationsConfig{
-			DryRun:      true,
-			Atomic:      false,
-			MaxParallel: 4,
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderOperationsSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Operations")
-}
-
-func TestRenderPackagesSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Packages: config.PackagesConfig{
-			SortBy:        "name",
-			AutoDiscover:  true,
-			ValidateNames: false,
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderPackagesSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Packages")
-}
-
-func TestRenderDoctorSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Doctor: config.DoctorConfig{
-			AutoFix:          true,
-			CheckManifest:    true,
-			CheckBrokenLinks: false,
-			CheckOrphaned:    true,
-			CheckPermissions: false,
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderDoctorSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Doctor")
-}
-
-func TestRenderExperimentalSection(t *testing.T) {
-	cfg := &config.ExtendedConfig{
-		Experimental: config.ExperimentalConfig{
-			Parallel:  true,
-			Profiling: false,
-		},
-	}
-	c := render.NewColorizer(false)
-	var buf bytes.Buffer
-
-	renderExperimentalSection(&buf, cfg, c)
-
-	output := buf.String()
-	assert.Contains(t, output, "Experimental")
 }
 
 func TestConfigListCommand_HasFormatFlag(t *testing.T) {
@@ -735,45 +538,61 @@ func TestConfigCommand_EveryCompletedKeyRoundTrips(t *testing.T) {
 	// invariant self-maintaining: a new getter without a matching setter
 	// (or sample here) fails this test instead of failing users.
 	samples := map[string]string{
-		"directories.package":          "/set/pkgs",
-		"directories.target":           "/set/target",
-		"directories.manifest":         "/set/manifest",
-		"logging.level":                "DEBUG",
-		"logging.format":               "json",
-		"logging.destination":          "stdout",
-		"logging.file":                 "/set/dot.log",
-		"symlinks.mode":                "absolute",
-		"symlinks.folding":             "false",
-		"symlinks.overwrite":           "true",
-		"symlinks.backup":              "true",
-		"symlinks.backup_suffix":       ".orig",
-		"symlinks.backup_dir":          "/set/backups",
-		"ignore.use_defaults":          "false",
-		"ignore.patterns":              "*.log,cache",
-		"ignore.overrides":             "keep,also",
-		"dotfile.translate":            "false",
-		"dotfile.prefix":               "custom-",
-		"dotfile.package_name_mapping": "false",
-		"output.format":                "json",
-		"output.color":                 "always",
-		"output.progress":              "false",
-		"output.verbosity":             "2",
-		"output.width":                 "120",
-		"operations.dry_run":           "true",
-		"operations.atomic":            "false",
-		"operations.max_parallel":      "4",
-		"packages.sort_by":             "links",
-		"packages.auto_discover":       "false",
-		"packages.validate_names":      "false",
-		"doctor.auto_fix":              "true",
-		"doctor.check_manifest":        "false",
-		"doctor.check_broken_links":    "false",
-		"doctor.check_orphaned":        "false",
-		"doctor.check_permissions":     "false",
-		"experimental.parallel":        "true",
-		"experimental.profiling":       "true",
+		"directories.package":            "/set/pkgs",
+		"directories.target":             "/set/target",
+		"directories.manifest":           "/set/manifest",
+		"logging.level":                  "DEBUG",
+		"logging.format":                 "json",
+		"logging.destination":            "stdout",
+		"logging.file":                   "/set/dot.log",
+		"symlinks.mode":                  "absolute",
+		"symlinks.folding":               "true",
+		"symlinks.overwrite":             "true",
+		"symlinks.backup":                "true",
+		"symlinks.backup_suffix":         ".orig",
+		"symlinks.backup_dir":            "/set/backups",
+		"ignore.use_defaults":            "false",
+		"ignore.patterns":                "*.log,cache",
+		"ignore.overrides":               "keep,also",
+		"dotfile.translate":              "false",
+		"dotfile.prefix":                 "custom-",
+		"dotfile.package_name_mapping":   "false",
+		"output.format":                  "json",
+		"output.color":                   "always",
+		"output.progress":                "false",
+		"output.verbosity":               "2",
+		"output.width":                   "120",
+		"operations.dry_run":             "true",
+		"operations.atomic":              "false",
+		"operations.max_parallel":        "4",
+		"packages.sort_by":               "links",
+		"packages.auto_discover":         "false",
+		"packages.validate_names":        "false",
+		"doctor.auto_fix":                "true",
+		"doctor.check_manifest":          "false",
+		"doctor.check_broken_links":      "false",
+		"doctor.check_orphaned":          "false",
+		"doctor.check_permissions":       "false",
+		"experimental.parallel":          "true",
+		"experimental.profiling":         "true",
+		"ignore.per_package_ignore":      "false",
+		"ignore.max_file_size":           "9876543210",
+		"ignore.interactive_large_files": "false",
+		"output.table_style":             "simple",
+		"update.check_on_startup":        "true",
+		"update.check_frequency":         "48",
+		"update.package_manager":         "manual",
+		"update.repository":              "someone/dot",
+		"update.include_prerelease":      "true",
+		"network.http_proxy":             "http://proxy.test",
+		"network.https_proxy":            "https://proxy.test",
+		"network.no_proxy":               "localhost",
+		"network.timeout":                "35",
+		"network.connect_timeout":        "15",
+		"network.tls_timeout":            "7",
 	}
 
+	require.Len(t, getValidConfigKeys(), len(samples))
 	for _, key := range getValidConfigKeys() {
 		t.Run(key, func(t *testing.T) {
 			sample, ok := samples[key]
@@ -816,5 +635,25 @@ func TestConfigCommand_GetRendersTypedValues(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, value)
 		})
+	}
+}
+
+func TestConfigListTextDisplaysAllSections(t *testing.T) {
+	path := isolatedConfig(t)
+	cfg := config.DefaultExtended()
+	cfg.Directories.Manifest = "/tmp/manifest.json"
+	cfg.Logging.File = "/tmp/dot.log"
+	cfg.Symlinks.BackupDir = "/tmp/backups"
+	cfg.Ignore.Patterns = []string{"*.log", "*.tmp"}
+	cfg.Ignore.Overrides = []string{"!important.log"}
+	cfg.Output.Verbosity = 2
+	require.NoError(t, config.NewWriter(path).Write(cfg, config.WriteOptions{Format: "yaml"}))
+	out, _, err := runSettingsCLI("config", "list")
+	require.NoError(t, err)
+	for _, want := range []string{"manifest.json", "/tmp/dot.log", "/tmp/backups", "INFO", "stderr", "relative", "true", "false", ".bak", "*.log", "*.tmp", "!important.log", "dot-", "text", "auto", "2"} {
+		require.Contains(t, out, want)
+	}
+	for _, key := range config.Keys() {
+		require.Contains(t, out, key)
 	}
 }

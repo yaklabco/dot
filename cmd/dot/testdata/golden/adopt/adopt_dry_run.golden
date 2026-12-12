@@ -1,0 +1,9 @@
+[DRY RUN] Adoption Preview
+
+Package: git
+  create directory <TMPDIR>
+  move file <TMPDIR> -> <TMPDIR>
+  create link <TMPDIR> -> <TMPDIR>
+  Record adoption layout in <TMPDIR>
+
+Total: 1 file into 1 package

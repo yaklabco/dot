@@ -27,7 +27,7 @@ func TestExtendedConfig_Default(t *testing.T) {
 
 	// Symlinks
 	assert.Equal(t, "relative", cfg.Symlinks.Mode)
-	assert.True(t, cfg.Symlinks.Folding)
+	assert.False(t, cfg.Symlinks.Folding)
 	assert.False(t, cfg.Symlinks.Overwrite)
 	assert.False(t, cfg.Symlinks.Backup)
 	assert.Equal(t, ".bak", cfg.Symlinks.BackupSuffix)

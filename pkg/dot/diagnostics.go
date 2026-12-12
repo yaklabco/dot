@@ -45,6 +45,8 @@ func (h HealthStatus) MarshalYAML() (interface{}, error) {
 
 // Issue represents a single diagnostic issue.
 type Issue struct {
+	Expected   string        `json:"expected,omitempty" yaml:"expected,omitempty"`
+	Actual     string        `json:"actual,omitempty" yaml:"actual,omitempty"`
 	Severity   IssueSeverity `json:"severity" yaml:"severity"`
 	Type       IssueType     `json:"type" yaml:"type"`
 	Path       string        `json:"path,omitempty" yaml:"path,omitempty"`
@@ -142,6 +144,7 @@ type DiagnosticStats struct {
 	BrokenLinks   int `json:"broken_links" yaml:"broken_links"`
 	OrphanedLinks int `json:"orphaned_links" yaml:"orphaned_links"`
 	ManagedLinks  int `json:"managed_links" yaml:"managed_links"`
+	IgnoredLinks  int `json:"ignored_links,omitempty" yaml:"ignored_links,omitempty"`
 }
 
 // ScanMode controls orphaned link detection behavior.

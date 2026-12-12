@@ -30,10 +30,16 @@ dot intentionally does not implement encryption or secrets management for severa
 
 ### Default Ignore Patterns
 
-Two security-related default patterns are effective:
+The default package scan excludes these names.
 
 - `.gnupg` - GPG keyring directory
 - `.password-store` - pass password store
+- Environment files including `.env`, `.env.*`, `dot-env` and `dot-env.*`
+
+A later negation can reinclude a file. Use `dot -nv manage app` to see which rule
+decided each match. To override an exception in a package's `.dotignore` for one run,
+use `dot -nv --no-dotignore --ignore '.env*' --ignore 'dot-env*' manage app`. Review the
+preview before applying it. Skipping the package file also disables its other rules.
 
 The default list also contains `.ssh/*.pem`, `.ssh/id_*`, `.ssh/*_rsa`, `.ssh/*_ecdsa`, and
 `.ssh/*_ed25519`. These patterns contain a path separator, and patterns containing a path separator
@@ -58,20 +64,18 @@ not ignored and can be managed safely.
 
 ### Secrets Detection
 
-`dot manage` and `dot adopt` scan the files involved and print a warning when a path matches a
-sensitive pattern. Detected categories are SSH keys, GPG keyrings, credential files
-(`.aws/credentials`, `.docker/config.json`, `secrets.*`), and environment files (`.env`, `.env.*`).
+`dot manage` reports whether a potentially sensitive path was **included** or **excluded**.
+The checks use filenames and paths. They cannot rule out secrets in other files.
 
 ```bash
-$ dot manage ssh
-
-Warning: Potential secrets detected:
-  - /home/user/dotfiles/ssh/id_rsa (SSH private and public keys)
+dot -nv manage app
+dot -n adopt app .config/app
 ```
 
-The warning is advisory. It does not stop the operation and it does not exclude the file; unless
-you have added an effective ignore pattern, the file will be linked or adopted. Review the warning
-and abort manually if it is not what you intended.
+The warning is advisory. Explicit adoption moves the paths you select, including the entire
+contents of a selected directory. Inspect those contents before adoption and again before
+committing them to version control. Ignore rules for regular package scans do not remove
+files from an adopted directory or from Git.
 
 ## Recommended Approaches
 

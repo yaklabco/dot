@@ -46,16 +46,11 @@ func scanCurrentState(ctx context.Context, fs domain.FSReader, desired planner.D
 		default:
 		}
 
-		// Check if path exists
-		if !fs.Exists(ctx, path) {
-			continue
-		}
-
-		// Check if it's a symlink
+		// Check links before following them. Stat hides dangling links.
 		if isLink, _ := fs.IsSymlink(ctx, path); isLink {
 			if linkTarget, err := fs.ReadLink(ctx, path); err == nil {
 				current.Links[path] = planner.LinkTarget{
-					Target: linkTarget,
+					Target: domain.LinkDestination(fs, path, linkTarget),
 				}
 			}
 			continue
@@ -151,6 +146,7 @@ func ScanStage() Pipeline[ScanInput, []domain.Package] {
 
 // PlanInput contains the input for planning operations
 type PlanInput struct {
+	Prefix             string
 	Packages           []domain.Package
 	TargetDir          domain.TargetPath
 	PackageNameMapping bool
@@ -172,17 +168,21 @@ func PlanStage() Pipeline[PlanInput, planner.DesiredState] {
 		if input.Translate != nil {
 			translate = *input.Translate
 		}
+		if translate && input.Prefix != "" {
+			return planner.DesiredWithPrefix(input.Packages, input.TargetDir, input.PackageNameMapping, input.Prefix)
+		}
 		return planner.ComputeDesiredState(input.Packages, input.TargetDir, input.PackageNameMapping, translate)
 	}
 }
 
 // ResolveInput contains the input for conflict resolution
 type ResolveInput struct {
-	Desired   planner.DesiredState
-	TargetDir domain.TargetPath
-	FS        domain.FS
-	Policies  planner.ResolutionPolicies
-	BackupDir string
+	OwnedLinks map[string]string
+	Desired    planner.DesiredState
+	TargetDir  domain.TargetPath
+	FS         domain.FS
+	Policies   planner.ResolutionPolicies
+	BackupDir  string
 }
 
 // ResolveStage creates a pipeline stage that resolves conflicts.
@@ -209,6 +209,30 @@ func ResolveStage() Pipeline[ResolveInput, planner.ResolveResult] {
 		// Scan only the specific paths we care about for conflict detection
 		// This is much more efficient than scanning the entire target directory
 		current := scanCurrentState(ctx, input.FS, input.Desired)
+		// During refresh a directory may replace an old owned link.
+		// Plan against its removal without touching the live filesystem.
+		for path, destination := range input.OwnedLinks {
+			if _, dir := input.Desired.Dirs[path]; dir {
+				delete(current.Links, path)
+				for child := range current.Files {
+					if isUnderPath(child, path) {
+						delete(current.Files, child)
+					}
+				}
+				for child := range current.Dirs {
+					if isUnderPath(child, path) {
+						delete(current.Dirs, child)
+					}
+				}
+				for child := range current.Links {
+					if isUnderPath(child, path) {
+						delete(current.Links, child)
+					}
+				}
+			} else if want, ok := input.Desired.Links[path]; ok && want.Source.String() != destination {
+				delete(current.Links, path)
+			}
+		}
 
 		// Check for cancellation before potentially long-running conflict resolution
 		select {

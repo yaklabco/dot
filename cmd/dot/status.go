@@ -6,7 +6,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/yaklabco/dot/internal/cli/renderer"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -21,58 +20,58 @@ func newStatusCommand() *cobra.Command {
 			return err
 		}
 
-		// Load extended config for table_style
-		configPath := getConfigFilePath()
-		extCfg, _ := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath)
+		return runStatus(cmd, args, cfg)
+	}
+	return cmd
+}
 
-		// Get format and color from local flags
-		format, _ := cmd.Flags().GetString("format")
-		color, _ := cmd.Flags().GetString("color")
-
-		// Create client
-		client, err := dot.NewClient(cfg)
-		if err != nil {
-			return formatError(err)
-		}
-
-		// Get status
-		status, err := client.Status(cmd.Context(), args...)
-		if err != nil {
-			return formatError(err)
-		}
-
-		// Determine colorization
-		colorize := shouldColorize(color)
-
-		// Create renderer with table_style from config
-		tableStyle := ""
-		if extCfg != nil {
-			tableStyle = extCfg.Output.TableStyle
-		}
-		r, err := renderer.NewRenderer(format, colorize, tableStyle)
-		if err != nil {
-			return fmt.Errorf("invalid format: %w", err)
-		}
-
-		// Render status
-		if err := r.RenderStatus(cmd.OutOrStdout(), status); err != nil {
-			return fmt.Errorf("render failed: %w", err)
-		}
-
-		// Add newline after output for better terminal spacing
-		if format == "text" || format == "table" {
-			fmt.Fprintln(cmd.OutOrStdout())
-		}
-
-		// Return error for packages that were not found
-		if len(status.NotFound) > 0 {
-			return fmt.Errorf("package not found: %s", strings.Join(status.NotFound, ", "))
-		}
-
-		return nil
+func runStatus(cmd *cobra.Command, args []string, cfg dot.Config) error {
+	output, err := resolveQueryOutput(cmd, cfg)
+	if err != nil {
+		return err
+	}
+	client, err := dot.NewClient(cfg)
+	if err != nil {
+		return formatError(err)
 	}
 
-	return cmd
+	// Get status
+	status, err := client.Status(cmd.Context(), args...)
+	if err != nil {
+		return formatError(err)
+	}
+
+	if err := output.reportStatus(cmd, cfg, status); err != nil {
+		return err
+	}
+	if len(status.NotFound) == 0 {
+		return nil
+	}
+	if !output.human() {
+		return fmt.Errorf("package not found, see not_found in the report")
+	}
+	return fmt.Errorf("package not found: %s", strings.Join(status.NotFound, ", "))
+}
+
+func (o queryOutput) reportStatus(cmd *cobra.Command, cfg dot.Config, status dot.Status) error {
+	if !o.human() {
+		return o.renderStatus(cmd.OutOrStdout(), status)
+	}
+	if len(status.Packages) == 0 && len(status.NotFound) > 0 {
+		return nil
+	}
+	if cfg.Quiet && !hasLinkErrors(status.Packages) {
+		return nil
+	}
+	// The human-readable error lists missing packages once.
+	status.NotFound = nil
+	if err := o.renderStatus(cmd.OutOrStdout(), status); err != nil {
+		return err
+	}
+	if len(status.Packages) == 0 && !cfg.Batch {
+		printEmptyQuery(cmd.OutOrStdout(), cfg)
+	}
+	return nil
 }
 
 // NewStatusCommand creates the status command.
@@ -99,48 +98,7 @@ The status includes installation timestamp, number of links, and link paths.`,
   # Show status with colors disabled
   dot status --color=never`,
 		ValidArgsFunction: packageCompletion(true), // Complete with installed packages
-		RunE: func(cmd *cobra.Command, args []string) error {
-			// Load extended config for table_style
-			configPath := getConfigFilePath()
-			extCfg, _ := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath)
-
-			// Create client
-			client, err := dot.NewClient(*cfg)
-			if err != nil {
-				return formatError(err)
-			}
-
-			// Get status
-			status, err := client.Status(cmd.Context(), args...)
-			if err != nil {
-				return formatError(err)
-			}
-
-			// Determine colorization
-			colorize := shouldColorize(color)
-
-			// Create renderer with table_style from config
-			tableStyle := ""
-			if extCfg != nil {
-				tableStyle = extCfg.Output.TableStyle
-			}
-			r, err := renderer.NewRenderer(format, colorize, tableStyle)
-			if err != nil {
-				return fmt.Errorf("invalid format: %w", err)
-			}
-
-			// Render status
-			if err := r.RenderStatus(cmd.OutOrStdout(), status); err != nil {
-				return fmt.Errorf("render failed: %w", err)
-			}
-
-			// Add newline after output for better terminal spacing
-			if format == "text" || format == "table" {
-				fmt.Fprintln(cmd.OutOrStdout())
-			}
-
-			return nil
-		},
+		RunE:              func(cmd *cobra.Command, args []string) error { return runStatus(cmd, args, *cfg) },
 	}
 
 	cmd.Flags().StringVarP(&format, "format", "f", "text", "Output format (text, json, yaml, table)")

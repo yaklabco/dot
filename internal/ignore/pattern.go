@@ -22,6 +22,7 @@ const (
 
 // Pattern represents a compiled pattern for matching paths.
 type Pattern struct {
+	Source   string
 	original string
 	regex    *regexp.Regexp
 	typ      PatternType

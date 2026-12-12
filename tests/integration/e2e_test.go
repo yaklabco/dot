@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -74,8 +75,6 @@ func TestE2E_Manage_MultiplePackages(t *testing.T) {
 
 // TestE2E_Manage_NestedDirectories tests managing packages with nested directories.
 func TestE2E_Manage_NestedDirectories(t *testing.T) {
-	t.Skip("Nested directory folding requires directory existence verification - tracked in separate task")
-
 	env := testutil.NewTestEnvironment(t)
 	client := testutil.NewTestClient(t, env)
 
@@ -93,9 +92,19 @@ func TestE2E_Manage_NestedDirectories(t *testing.T) {
 	configNvim := filepath.Join(env.TargetDir, ".config/nvim")
 	testutil.AssertDir(t, configNvim)
 
-	// Verify files exist (as symlinks or in symlinked directory)
-	initVim := filepath.Join(env.TargetDir, ".config/nvim/init.vim")
-	testutil.AssertFile(t, initVim, "syntax on\nset number")
+	// Both levels must resolve to the live package files.
+	for _, file := range []struct{ name, content string }{
+		{"init.vim", "syntax on\nset number"},
+		{"plugin/settings.vim", "let g:loaded_netrw=1"},
+	} {
+		target := filepath.Join(configNvim, file.name)
+		testutil.AssertFile(t, target, file.content)
+		sourceInfo, err := os.Stat(filepath.Join(env.PackageDir, "nvim", "dot-config", "nvim", file.name))
+		require.NoError(t, err)
+		targetInfo, err := os.Stat(target)
+		require.NoError(t, err)
+		require.True(t, os.SameFile(sourceInfo, targetInfo), file.name)
+	}
 }
 
 // TestE2E_Manage_Idempotent tests that re-managing is idempotent.
@@ -180,14 +189,14 @@ func TestE2E_Unmanage_MultiplePackages(t *testing.T) {
 
 // TestE2E_Unmanage_EmptyDirectoryCleanup tests that empty directories are cleaned up.
 func TestE2E_Unmanage_EmptyDirectoryCleanup(t *testing.T) {
-	t.Skip("Nested directory cleanup requires directory existence verification - tracked in separate task")
-
 	env := testutil.NewTestEnvironment(t)
 	client := testutil.NewTestClient(t, env)
 
-	// Create package with nested structure
+	// Clean up the package's empty directories while preserving local files.
+	env.FixtureBuilder().FileTree(env.TargetDir).File(".config/local", "keep")
 	env.FixtureBuilder().Package("nvim").
 		WithFile("dot-config/nvim/init.vim", "syntax on").
+		WithFile("dot-config/nvim/plugin/settings.vim", "set number").
 		Create()
 
 	err := client.Manage(env.Context(), "nvim")
@@ -196,6 +205,7 @@ func TestE2E_Unmanage_EmptyDirectoryCleanup(t *testing.T) {
 	// Verify directory created
 	configNvim := filepath.Join(env.TargetDir, ".config/nvim")
 	testutil.AssertDir(t, configNvim)
+	testutil.AssertFile(t, filepath.Join(configNvim, "plugin", "settings.vim"), "set number")
 
 	// Unmanage
 	err = client.Unmanage(env.Context(), "nvim")
@@ -203,6 +213,8 @@ func TestE2E_Unmanage_EmptyDirectoryCleanup(t *testing.T) {
 
 	// Verify empty directories removed
 	testutil.AssertNotExists(t, configNvim)
+	testutil.AssertFile(t, filepath.Join(env.TargetDir, ".config", "local"), "keep")
+	testutil.AssertFile(t, filepath.Join(env.PackageDir, "nvim", "dot-config", "nvim", "init.vim"), "syntax on")
 }
 
 // TestE2E_Remanage_Unchanged tests remanaging unchanged packages (no-op).
@@ -262,8 +274,6 @@ func TestE2E_Remanage_Modified(t *testing.T) {
 
 // TestE2E_Adopt_SingleFile tests adopting a single file.
 func TestE2E_Adopt_SingleFile(t *testing.T) {
-	t.Skip("Adopt functionality requires additional implementation - tracked in separate task")
-
 	env := testutil.NewTestEnvironment(t)
 	client := testutil.NewTestClient(t, env)
 
@@ -283,21 +293,19 @@ func TestE2E_Adopt_SingleFile(t *testing.T) {
 	packageVimrc := filepath.Join(env.PackageDir, "vim/dot-vimrc")
 	testutil.AssertFile(t, packageVimrc, "set nocompatible\nset number")
 
-	// Verify symlink created
-	testutil.AssertLinkContains(t, vimrcPath, "dot-vimrc")
+	// Verify that the original target now reads from the retained package file.
+	testutil.AssertLinkContains(t, vimrcPath, filepath.Join("vim", "dot-vimrc"))
+	testutil.AssertFile(t, vimrcPath, "set nocompatible\nset number")
+	env.FixtureBuilder().FileTree(env.PackageDir).File("vim/dot-vimrc", "set number")
+	testutil.AssertFile(t, vimrcPath, "set number")
 }
 
 // TestE2E_Adopt_MultipleFiles tests adopting multiple files.
 func TestE2E_Adopt_MultipleFiles(t *testing.T) {
-	t.Skip("Adopt functionality requires additional implementation - tracked in separate task")
-
 	env := testutil.NewTestEnvironment(t)
 	client := testutil.NewTestClient(t, env)
 
-	// Create package directory
-	env.FixtureBuilder().Package("zsh").Create()
-
-	// Create existing files
+	// Adopt the existing files together into a new package.
 	env.FixtureBuilder().FileTree(env.TargetDir).
 		File(".zshrc", "export EDITOR=vim").
 		File(".zshenv", "export PATH=/usr/local/bin:$PATH")
@@ -310,9 +318,14 @@ func TestE2E_Adopt_MultipleFiles(t *testing.T) {
 	testutil.AssertFile(t, filepath.Join(env.PackageDir, "zsh/dot-zshrc"), "export EDITOR=vim")
 	testutil.AssertFile(t, filepath.Join(env.PackageDir, "zsh/dot-zshenv"), "export PATH=/usr/local/bin:$PATH")
 
-	// Verify symlinks created
-	testutil.AssertLinkContains(t, filepath.Join(env.TargetDir, ".zshrc"), "dot-zshrc")
-	testutil.AssertLinkContains(t, filepath.Join(env.TargetDir, ".zshenv"), "dot-zshenv")
+	testutil.AssertLinkContains(t, filepath.Join(env.TargetDir, ".zshrc"), filepath.Join("zsh", "dot-zshrc"))
+	testutil.AssertLinkContains(t, filepath.Join(env.TargetDir, ".zshenv"), filepath.Join("zsh", "dot-zshenv"))
+	installed, err := client.List(env.Context())
+	require.NoError(t, err)
+	require.Len(t, installed, 1)
+	require.Equal(t, "zsh", installed[0].Name)
+	require.Equal(t, "adopted", installed[0].Source)
+	require.ElementsMatch(t, []string{".zshrc", ".zshenv"}, installed[0].Links)
 }
 
 // TestE2E_Combined_ManageUnmanageIdentity tests manage then unmanage restores state.
@@ -342,8 +355,6 @@ func TestE2E_Combined_ManageUnmanageIdentity(t *testing.T) {
 
 // TestE2E_Combined_ManageAdoptUnmanage tests combined workflow.
 func TestE2E_Combined_ManageAdoptUnmanage(t *testing.T) {
-	t.Skip("Adopt functionality requires additional implementation - tracked in separate task")
-
 	env := testutil.NewTestEnvironment(t)
 	client := testutil.NewTestClient(t, env)
 
@@ -355,13 +366,9 @@ func TestE2E_Combined_ManageAdoptUnmanage(t *testing.T) {
 	err := client.Manage(env.Context(), "vim")
 	require.NoError(t, err)
 
-	// Create zsh package with file
-	env.FixtureBuilder().Package("zsh").
-		WithFile("dot-zshrc", "export EDITOR=vim").
-		Create()
-
-	// Manage zsh package
-	err = client.Manage(env.Context(), "zsh")
+	// Adopt an existing shell configuration alongside the managed editor.
+	env.FixtureBuilder().FileTree(env.TargetDir).File(".zshrc", "export EDITOR=vim")
+	err = client.Adopt(env.Context(), []string{".zshrc"}, "zsh")
 	require.NoError(t, err)
 
 	// Verify both packages installed
@@ -372,7 +379,15 @@ func TestE2E_Combined_ManageAdoptUnmanage(t *testing.T) {
 	err = client.Unmanage(env.Context(), "vim", "zsh")
 	require.NoError(t, err)
 
-	// Verify all links removed
+	// The managed link disappears. The adopted file returns as a regular file.
 	testutil.AssertNotExists(t, filepath.Join(env.TargetDir, ".vimrc"))
-	testutil.AssertNotExists(t, filepath.Join(env.TargetDir, ".zshrc"))
+	restored := filepath.Join(env.TargetDir, ".zshrc")
+	info, err := os.Lstat(restored)
+	require.NoError(t, err)
+	require.True(t, info.Mode().IsRegular())
+	testutil.AssertFile(t, restored, "export EDITOR=vim")
+	testutil.AssertFile(t, filepath.Join(env.PackageDir, "zsh", "dot-zshrc"), "export EDITOR=vim")
+	installed, err := client.List(env.Context())
+	require.NoError(t, err)
+	require.Empty(t, installed)
 }

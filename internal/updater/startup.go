@@ -85,10 +85,16 @@ func (sc *StartupChecker) Check() (*CheckResult, error) {
 		return &CheckResult{SkipCheck: true}, nil
 	}
 
-	// Record that we checked
-	if err := sc.stateManager.RecordCheck(); err != nil {
-		// Non-fatal error
-		_ = err
+	// Cache only a successful check. Failed refreshes leave the last known
+	// release intact so a local operation never depends on the network.
+	state, err := sc.stateManager.Load()
+	if err == nil {
+		state.LastCheck = time.Now()
+		state.Repository = sc.config.Update.Repository
+		state.Prerelease = sc.config.Update.IncludePrerelease
+		state.LatestVersion = latestRelease.TagName
+		state.ReleaseURL = latestRelease.HTMLURL
+		_ = sc.stateManager.Save(state)
 	}
 
 	if !hasUpdate {
@@ -104,6 +110,23 @@ func (sc *StartupChecker) Check() (*CheckResult, error) {
 		ReleaseURL:      latestRelease.HTMLURL,
 		SkipCheck:       false,
 	}, nil
+}
+
+// NotifyAndRefresh displays the most recent applicable result immediately.
+// The refresh runs only for as long as the foreground process is alive.
+func (sc *StartupChecker) NotifyAndRefresh() {
+	if !sc.config.Update.CheckOnStartup || sc.config.Update.CheckFrequency < 0 {
+		return
+	}
+	state, err := sc.stateManager.Load()
+	if err == nil && state.Repository == sc.config.Update.Repository && state.Prerelease == sc.config.Update.IncludePrerelease {
+		latest, latestErr := ParseVersion(state.LatestVersion)
+		current, currentErr := ParseVersion(sc.currentVersion)
+		if latestErr == nil && currentErr == nil && latest.IsNewerThan(current) {
+			sc.ShowNotification(&CheckResult{UpdateAvailable: true, LatestVersion: state.LatestVersion, ReleaseURL: state.ReleaseURL})
+		}
+	}
+	go func() { _, _ = sc.Check() }()
 }
 
 // Color codes for terminal output

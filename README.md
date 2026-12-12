@@ -117,16 +117,56 @@ The repository can include:
 
 ### Package Directory Resolution
 
-`dot` intelligently locates your dotfiles repository using the following precedence:
+For an existing installation, the first applicable source wins.
 
-1. **Explicit flag**: `--dir /path/to/dotfiles` (highest priority)
-2. **Environment variable**: `DOT_PACKAGE_DIR=/path/to/dotfiles`
-3. **Current directory**: If current directory contains `.dotbootstrap.yaml`
-4. **Parent search**: Searches up directory tree for `.dotbootstrap.yaml`
-5. **Configuration file**: From `directories.package` in config
-6. **Default fallback**: `~/.dotfiles` (lowest priority)
+| Order | Package directory |
+|---|---|
+| 1 | Explicit `--dir`, including `--dir .` |
+| 2 | `DOT_PACKAGE_DIR` |
+| 3 | Nearest `.dotbootstrap.yaml` in the current directory or its parents, stopping at home or the filesystem root |
+| 4 | `DOT_DIRECTORIES_PACKAGE` |
+| 5 | `directories.package` from the user settings |
+| 6 | Current directory |
 
-This means you can `cd` into your dotfiles directory and run `dot` commands without flags, or set `DOT_PACKAGE_DIR` for project-wide consistency.
+Use `dot -v list` to inspect the selected paths and their origins. A new
+`dot clone` derives the destination from the repository name unless you
+supply `--dir`. Use `--save` to remember it for future commands.
+
+### Sync two machines
+
+On the first machine, start in a Git checkout that tracks an upstream
+branch. With the sample `dot-vim` package installed, saving a change in
+`~/.vim/vimrc` changes the tracked file. Inspect the push before publishing.
+
+```bash
+cd ~/dotfiles
+dot sync --push --dry-run
+git add -- dot-vim/vimrc
+dot sync --push --staged
+```
+
+Plain `--push` includes **all Git changes**, even unrelated untracked files.
+`--staged` commits just the index before pulling. Both modes push any pending
+commits too. If a push is rejected, correct the cause and retry with the
+same flags, even if the working tree is clean.
+
+On the second machine, replace the URL with your own. Review the checkout,
+preview the selection, then install. Run the last command to pick up later
+changes and refresh the links.
+
+```bash
+dot clone --checkout-only https://github.com/user/dotfiles
+cd dotfiles
+dot --dir . clone --resume --dry-run https://github.com/user/dotfiles
+dot --dir . clone --resume --save https://github.com/user/dotfiles
+dot sync --require-healthy
+```
+
+If Git stops during rebase, inspect `git status` in the checkout. Resolve
+and stage the listed files, then run `git rebase --continue`, or use
+`git rebase --abort` to cancel the rebase. If restoring the autostash
+caused conflicts after the rebase finished, resolve those paths and check
+`git stash list` before retrying sync. No push proceeds with unresolved paths.
 
 ### Initial Setup
 
@@ -218,9 +258,14 @@ Files prefixed with `dot-` are translated to dotfiles (leading `.`):
 
 Both package-level and file-level translation work together.
 
-### Directory Folding
+Choose another filename prefix with `dotfile.prefix`. For instance,
+`hidden-` maps `editor/hidden-settings` to `~/editor/.settings` under
+default package mapping. Package names keep their `dot-` convention.
 
-When all files in a directory belong to a single package, dot creates a single directory-level symlink instead of individual file symlinks, reducing symlink count and improving performance.
+Dot records adopted file locations in `PACKAGE/.dot-adopt.json`. When
+adopting a whole directory, it creates one link and stores the layout
+beside the package in `.dot-adopt-PACKAGE.json`. Commit the layout with
+the package to reproduce the placement on another machine.
 
 ## Usage
 
@@ -299,16 +344,15 @@ dot adopt ~/.vimrc
 # Creates package: dot-vimrc
 
 # Auto-naming: single directory (package name derived from directory)
-dot adopt ~/.ssh
-# Creates package: dot-ssh
+dot adopt ~/.config/nvim
+# Creates package: nvim
 
 # Explicit package: specify package name for multiple files
 dot adopt vim ~/.vimrc ~/.vim
 dot adopt zsh ~/.zshrc ~/.zprofile ~/.zshenv
 
-# Shell glob expansion: specify package name
-dot adopt git .git*
-# Package "git" with all .git* files
+# Name the files explicitly so the shell cannot include private files.
+dot adopt git ~/.gitconfig ~/.gitignore
 ```
 
 **Note**: When adopting multiple files via command line, you must provide an explicit package name as the first argument.
@@ -346,7 +390,9 @@ dot clone --dir ~/packages https://github.com/user/dotfiles
 The clone command:
 - Clones the Git repository into a subdirectory (named after the repo, like `git clone`)
 - Reads `.dotbootstrap.yaml` if present for configuration
-- Prompts for package selection (or uses specified profile)
+- Selects a profile or prompts on a terminal. Without either, selects all eligible packages.
+- Supports `--checkout-only`, then `--resume --dry-run` to inspect policies and exclusions.
+- Requires explicit `--allow-overwrite` for overwrite policies.
 - Creates all symlinks for selected packages
 - Tracks repository information in manifest for future updates
 
@@ -463,10 +509,10 @@ dot list --format json
     --backup-dir PATH Directory for backup files (default: <target>/.dot-backup)
 -n, --dry-run         Show what would be done without applying changes
 -v, --verbose         Increase verbosity: -v (info), -vv (debug), -vvv (trace)
--q, --quiet           Suppress all non-error output
-    --log-json        Output logs in JSON format
+-q, --quiet           Suppress routine messages. Keep errors and requested data.
+    --log-json        Write one JSON diagnostic per line to stderr
     --no-color        Disable color output
-    --batch           Batch mode for scripting (implies --quiet, non-interactive)
+    --batch           No prompts or paging. Keeps requested data and errors.
     --ignore PATTERN  Additional ignore patterns (repeatable, supports !negation)
     --max-file-size S Maximum file size to include (e.g. 100MB); empty = no limit
     --no-defaults     Disable default ignore patterns (.git, .DS_Store, etc.)
@@ -476,22 +522,25 @@ dot list --format json
     --pprof ADDR      Enable pprof HTTP server on address (e.g. :6060)
 ```
 
-Symlink mode and directory folding are configuration keys, not flags: set
-`symlinks.mode` to `absolute` and `symlinks.folding` to `false`.
+New links default to relative paths. Use `dot config set symlinks.mode absolute`
+for fixed source paths. Dot links individual files. Directory folding is
+unsupported.
 
 ### Maintenance Commands
 
 #### Tool Upgrade
 
-Update dot to the latest version:
+Check for a release and preview the upgrade command.
 
 ```bash
-# Check for and install updates
-dot upgrade
-
-# Check without installing
 dot upgrade --check-only
+dot --dry-run upgrade
 ```
+
+By default, `dot upgrade` detects an available package manager and prints
+manual instructions. To let dot run a supported manager, explicitly configure
+the one that installed this copy. Pacman always requires a manual upgrade.
+See [Updates and Version Management](docs/user/10-updates.md).
 
 ## Configuration
 
@@ -511,8 +560,8 @@ dot config list
 # Get a specific value
 dot config get directories.package
 
-# Set a value (log levels are upper case)
-dot config set logging.level DEBUG
+# Enable debug diagnostics by default
+dot config set output.verbosity 3
 
 # Show configuration file path
 dot config path
@@ -523,17 +572,14 @@ dot config upgrade
 
 ### Configuration Locations
 
-Resolved in order (first match wins for the file; env and flags then overlay):
-
-1. Repository-local: `<package-dir>/.config/dot/config.yaml` (highest file priority)
-2. `$DOT_CONFIG`, if set, naming an explicit config file
-3. User global: `$XDG_CONFIG_HOME/dot/config.yaml`, else `~/.config/dot/config.yaml`
-4. Environment variables: `DOT_` prefix with `.` replaced by `_`
-   (for example `DOT_DIRECTORIES_PACKAGE`, `DOT_LOGGING_LEVEL`)
-5. Command-line flags (highest priority)
-
-Environment and flag overlays cover a subset of keys only; see
-`internal/config/loader.go` for the bound key list.
+Dot reads the user file named by `DOT_CONFIG`, or the file in
+`$XDG_CONFIG_HOME/dot` (normally `~/.config/dot`). After resolving the
+[package directory](#package-directory-resolution), it overlays repository
+settings from `.config/dot` per key. Each directory can contain one
+`config.yaml`, `config.yml`, `config.json` or `config.toml`. Environment
+settings and explicit flags take precedence. Check the source of an
+effective value with `dot config get symlinks.mode --show-origin`.
+Use `dot config set --scope repo` to change the repository file.
 
 ### Configuration Example
 
@@ -550,16 +596,12 @@ directories:
   target: "~"
 
 logging:
-  level: INFO
   format: text
-  destination: stderr
 
 symlinks:
   mode: relative
-  folding: true
   overwrite: false
   backup: false
-  backup_suffix: .bak
   backup_dir: ""
 
 ignore:
@@ -578,11 +620,9 @@ dotfile:
 output:
   format: text
   color: auto
-  progress: true
   verbosity: 1
 
 operations:
-  atomic: true
   dry_run: false
 ```
 
@@ -596,10 +636,9 @@ for the complete 12-section schema.
 | `directories.package` | string | `.` | Source directory containing packages |
 | `directories.target` | string | `$HOME` | Destination for symlinks |
 | `directories.manifest` | string | `$XDG_DATA_HOME/dot/manifest` | Installation state directory |
-| `logging.level` | string | `INFO` | One of `DEBUG`, `INFO`, `WARN`, `ERROR` (case sensitive) |
+| `output.verbosity` | integer | `1` | `0` quiet, `1` normal, `2` verbose, `3` debug |
 | `logging.format` | string | `text` | `text` or `json` |
 | `symlinks.mode` | string | `relative` | `relative` or `absolute` |
-| `symlinks.folding` | boolean | `true` | Enable directory folding optimization |
 | `symlinks.overwrite` | boolean | `false` | Replace conflicting files |
 | `symlinks.backup` | boolean | `false` | Back up conflicting files before replacing |
 | `symlinks.backup_dir` | string | `<target>/.dot-backup` | Conflict backup destination |
@@ -608,10 +647,10 @@ for the complete 12-section schema.
 | `dotfile.translate` | boolean | `true` | Translate `dot-` file prefixes to `.` |
 | `dotfile.package_name_mapping` | boolean | `true` | `true` for the name-mapped layout, `false` for the full-tree (Stow-style) layout |
 | `output.format` | string | `text` | `text`, `json`, `yaml`, or `table` |
-| `operations.atomic` | boolean | `true` | Roll back the whole plan on any failure |
+| `operations.atomic` | boolean | `true` | Compatibility setting. Rollback is always enabled. |
 
-`dot config get` resolves a subset of keys, and `dot config set` accepts a larger
-but different subset. Neither covers `update.*` or `network.*`.
+Use `dot config list --show-origin` for resolved settings and
+`dot config list --file-only --scope repo` for the repository document.
 
 ## Conflict Resolution
 
@@ -644,19 +683,12 @@ DOT_SYMLINKS_OVERWRITE=true dot manage vim
 
 ### Backup Behavior
 
-Backup destination defaults to `<target>/.dot-backup` and is overridden with the
-global `--backup-dir` flag or the `symlinks.backup_dir` configuration key. Backup
-files are named `<basename>.<path-hash>.<YYYYMMDD-HHMMSS>`, where `<path-hash>` is
-the first four bytes of the SHA-256 of the source path, so files sharing a basename
-in different directories do not collide. The backup directory is created on demand
-when the first backup is written.
-
-Known limitations:
-
-- `symlinks.backup_suffix` is accepted and validated but not applied to conflict
-  backup filenames.
-- `symlinks.backup_dir` can be read with `dot config get` but not written with
-  `dot config set`; edit the configuration file or use `--backup-dir`.
+Dot creates `<target>/.dot-backup` on demand. Choose another directory with
+`--backup-dir` or `dot config set symlinks.backup_dir PATH`. Each filename
+contains the original basename, a hash of the target path, a UTC timestamp
+and a random suffix so repeated backups keep separate copies. Run
+`dot -n unmanage PACKAGE` to see the paths retained for that installation.
+The compatibility setting `symlinks.backup_suffix` has no effect.
 
 See [User Guide - Workflows](docs/user/06-workflows.md) for conflict resolution strategies.
 
@@ -800,19 +832,21 @@ import (
 
 func main() {
     cfg := dot.Config{
-        PackageDir: "/home/user/dotfiles",
-        TargetDir:  "/home/user",
-        LinkMode:   dot.LinkRelative,
-        Folding:    true,
+        PackageDir:         "/home/user/dotfiles",
+        TargetDir:          "/home/user",
+        LinkMode:           dot.LinkRelative,
+        PackageNameMapping: true,
+        FS:                 dot.NewOSFilesystem(),
+        Logger:             dot.NewNoopLogger(),
     }
-    
-    client, err := dot.New(cfg)
+
+    client, err := dot.NewClient(cfg)
     if err != nil {
         panic(err)
     }
-    
+
     ctx := context.Background()
-    if err := client.Manage(ctx, "vim", "tmux"); err != nil {
+    if err := client.Manage(ctx, "dot-vim", "dot-tmux"); err != nil {
         panic(err)
     }
 }
@@ -867,7 +901,7 @@ dot is inspired by [GNU Stow](https://www.gnu.org/software/stow/). dot provides 
 |---------|-----|----------|
 | Basic stow/unstow | Yes | Yes |
 | Conflict detection | Yes | Yes |
-| Directory folding | Yes | Yes |
+| Directory folding | No | Yes |
 | Incremental updates | Yes | No |
 | Transactional operations | Yes | No |
 | Parallel execution | Planned | No |

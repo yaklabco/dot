@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/yaklabco/dot/internal/cli/shellquote"
 	"github.com/yaklabco/dot/internal/doctor"
 	"github.com/yaklabco/dot/internal/domain"
 	"github.com/yaklabco/dot/internal/manifest"
@@ -15,6 +18,7 @@ import (
 
 // DoctorService handles health check and diagnostic operations.
 type DoctorService struct {
+	config        Config
 	fs            FS
 	logger        Logger
 	manifestSvc   *ManifestService
@@ -111,10 +115,14 @@ func (s *DoctorService) DoctorWithMode(ctx context.Context, mode DiagnosticMode,
 
 	// Fast mode: Essential checks only
 	// 1. Manifest Integrity Check
-	engine.RegisterCheck(doctor.NewManifestIntegrityCheck(fsAdapter, manifestLoader, s.targetDir, newTargetPath, IsManifestNotFoundError))
+	if s.config.Settings == nil || s.config.Settings.Doctor.CheckManifest {
+		engine.RegisterCheck(doctor.NewManifestIntegrityCheck(fsAdapter, manifestLoader, s.targetDir, newTargetPath, IsManifestNotFoundError))
+	}
 
 	// 2. Managed Packages Check
-	engine.RegisterCheck(doctor.NewManagedPackageCheck(fsAdapter, manifestLoader, healthChecker, s.targetDir, newTargetPath, IsManifestNotFoundError))
+	if s.config.Settings == nil || s.config.Settings.Doctor.CheckBrokenLinks {
+		engine.RegisterCheck(doctor.NewManagedPackageCheck(fsAdapter, manifestLoader, healthChecker, s.targetDir, newTargetPath, IsManifestNotFoundError))
+	}
 
 	// 3. Orphan Check - registered when scan mode enables it, regardless of diagnostic mode.
 	// Users set --scan-mode to control orphan detection independently from --mode.
@@ -152,7 +160,55 @@ func (s *DoctorService) DoctorWithMode(ctx context.Context, mode DiagnosticMode,
 	}
 
 	// Transform report to legacy DiagnosticReport for CLI compatibility
-	return s.transformReport(report), nil
+	diagnostics := s.transformReport(report)
+	s.suggestRegistration(ctx, diagnostics.Issues)
+	return diagnostics, nil
+}
+
+// A link already pointing into a package cannot be adopted. Recommend manage
+// only when its read-only plan recognizes that exact link as already present.
+func (s *DoctorService) suggestRegistration(ctx context.Context, issues []Issue) {
+	plans := make(map[string]Plan)
+	var client *Client
+	for i, issue := range issues {
+		if issue.Type != IssueOrphanedLink || issue.Severity == SeverityError {
+			continue
+		}
+		full := filepath.Join(s.targetDir, issue.Path)
+		dest, err := s.fs.ReadLink(ctx, full)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(s.packageDir, domain.LinkDestination(s.fs, full, dest))
+		if err != nil || !filepath.IsLocal(rel) || rel == "." {
+			if !filepath.IsAbs(dest) {
+				issues[i].Suggestion = "Review the relative link. Use doctor ignore to acknowledge it if intentional."
+			}
+			continue
+		}
+		name, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+		issues[i].Suggestion = fmt.Sprintf("Check the layout of package %q. This link already points into the repository.", name)
+		if client == nil {
+			cfg := s.config
+			cfg.InteractiveLargeFiles = false
+			cfg.Backup, cfg.Overwrite = false, false
+			client, err = NewClient(cfg)
+			if err != nil {
+				return
+			}
+		}
+		plan, seen := plans[name]
+		if !seen {
+			plan, err = client.PlanManage(ctx, name)
+			if err != nil || len(plan.Metadata.Conflicts) > 0 {
+				plan = Plan{}
+			}
+			plans[name] = plan
+		}
+		if slices.Contains(plan.SkippedLinksForPackage(name), full) {
+			issues[i].Suggestion = "Register this existing link with " + shellquote.PackageCommand("manage", name, s.packageDir, s.targetDir)
+		}
+	}
 }
 
 // PreFlightCheck performs quick checks before an operation.
@@ -246,7 +302,9 @@ func extractSuggestion(ctx map[string]any) string {
 
 // convertIssue converts domain issue to public issue.
 func convertIssue(internalIssue domain.Issue) Issue {
-	return Issue{
+	expected, _ := internalIssue.Context["expected"].(string)
+	actual, _ := internalIssue.Context["actual"].(string)
+	return Issue{Expected: expected, Actual: actual,
 		Severity:   convertSeverity(internalIssue.Severity),
 		Type:       convertIssueType(internalIssue.Code),
 		Path:       internalIssue.Path,
@@ -281,6 +339,7 @@ func (s *DoctorService) transformReport(internal doctor.DiagnosticReport) Diagno
 		stats.BrokenLinks += aggregateStat(res.Stats, "broken_links")
 		stats.OrphanedLinks += aggregateStat(res.Stats, "orphaned_links")
 		stats.ManagedLinks += aggregateStat(res.Stats, "managed_links")
+		stats.IgnoredLinks += aggregateStat(res.Stats, "ignored_links")
 
 		for _, internalIssue := range res.Issues {
 			issues = append(issues, convertIssue(internalIssue))
@@ -354,8 +413,8 @@ type linkHealthCheckerAdapter struct {
 	checker *HealthChecker
 }
 
-func (a *linkHealthCheckerAdapter) CheckLink(ctx context.Context, packageName, linkPath, packageDir string) doctor.LinkHealthResult {
-	result := a.checker.CheckLink(ctx, packageName, linkPath, packageDir)
+func (a *linkHealthCheckerAdapter) CheckLink(ctx context.Context, packageName, linkPath, packageDir, memberPath string) doctor.LinkHealthResult {
+	result := a.checker.checkLink(ctx, packageName, linkPath, packageDir, memberPath)
 
 	var severity domain.IssueSeverity
 	switch result.Severity {
@@ -367,7 +426,7 @@ func (a *linkHealthCheckerAdapter) CheckLink(ctx context.Context, packageName, l
 		severity = domain.IssueSeverityInfo
 	}
 
-	return doctor.LinkHealthResult{
+	return doctor.LinkHealthResult{Expected: result.Expected, Actual: result.Actual,
 		IsHealthy:  result.IsHealthy,
 		Severity:   severity,
 		IssueType:  doctor.IssueType(result.IssueType.String()),
@@ -433,3 +492,5 @@ func (a *doctorFSAdapter) MkdirAll(ctx context.Context, path string, perm os.Fil
 func (a *doctorFSAdapter) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
 	return a.fs.Stat(ctx, name)
 }
+
+func (a *doctorFSAdapter) LinkParent(path string) string { return domain.LinkParent(a.fs, path) }

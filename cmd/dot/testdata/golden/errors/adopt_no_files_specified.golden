@@ -1,5 +1,1 @@
-Error: interactive mode requires a terminal (TTY)
-
-To adopt files in non-interactive mode:
-  dot adopt FILE                    # Auto-name package from file
-  dot adopt PACKAGE FILE [FILE...]  # Specify package name
+Error: interactive mode requires a terminal (TTY). Use dot adopt FILE or dot adopt PACKAGE FILE [FILE...]

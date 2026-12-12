@@ -1,1 +1,1 @@
-Error: source does not exist: "<CWD>/file2" (paths without ./ or ../ are resolved from target directory)
+Error: source does not exist: "<TMPDIR>/001/target/file2" (paths without ./ or ../ are resolved from target directory)

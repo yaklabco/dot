@@ -1,6 +1,9 @@
 package doctor
 
-import "path/filepath"
+import (
+	"path/filepath"
+	"strings"
+)
 
 // PatternCategory describes type of symlink based on its target.
 type PatternCategory struct {
@@ -61,73 +64,28 @@ func DefaultPatternCategories() []PatternCategory {
 // CategorizeSymlink returns category for a symlink target, or nil if unknown.
 func CategorizeSymlink(target string, categories []PatternCategory) *PatternCategory {
 	for i, cat := range categories {
-		if matchesCategoryPatterns(target, cat.Patterns) {
+		if MatchingTargetPattern(target, cat.Patterns) != "" {
 			return &categories[i]
 		}
 	}
 	return nil
 }
 
-// matchesCategoryPatterns checks if a target matches any of the given patterns.
-func matchesCategoryPatterns(target string, patterns []string) bool {
+// MatchingTargetPattern finds the same destination rule used during classification.
+func MatchingTargetPattern(target string, patterns []string) string {
+	path := filepath.ToSlash(target)
 	for _, pattern := range patterns {
-		// filepath.Match doesn't support ** or multiple path segments
-		// Use simple substring matching for patterns with * prefix
-		if len(pattern) > 2 && pattern[:2] == "*/" {
-			// Pattern like "*/bin/*" - check if path contains this segment
-			segments := pattern[2:] // Remove */
-			if matchesPathSegment(target, segments) {
-				return true
+		// Built-in rules such as */.cargo/bin/* denote complete directory
+		// components at any depth. The destination can have nested children.
+		if strings.HasPrefix(pattern, "*/") && strings.HasSuffix(pattern, "/*") && len(pattern) > 3 {
+			if strings.Contains(path, pattern[1:len(pattern)-1]) {
+				return pattern
 			}
-		} else {
-			// Direct glob matching for simpler patterns
-			matched, _ := filepath.Match(pattern, target)
-			if matched {
-				return true
-			}
+			continue
+		}
+		if ok, _ := filepath.Match(pattern, target); ok {
+			return pattern
 		}
 	}
-	return false
-}
-
-// matchesPathSegment checks if a path contains the given segment pattern.
-func matchesPathSegment(path, segment string) bool {
-	// Convert to forward slashes for consistent matching
-	path = filepath.ToSlash(path)
-	segment = filepath.ToSlash(segment)
-
-	// Check if segment appears anywhere in the path
-	// For patterns like ".cargo/bin/*", we want to match "/home/user/.cargo/bin/rustup"
-	parts := filepath.SplitList(path)
-	if len(parts) == 0 {
-		parts = []string{path}
-	}
-
-	// Simple contains check for segment
-	return containsSegment(path, segment)
-}
-
-// containsSegment checks if the path contains the segment pattern.
-func containsSegment(path, segment string) bool {
-	// For a pattern like ".cargo/bin/*", check if ".cargo/bin/" is in the path
-	if segment[len(segment)-1] == '*' {
-		prefix := segment[:len(segment)-1]
-		return containsSubstring(path, prefix)
-	}
-	return containsSubstring(path, segment)
-}
-
-// containsSubstring performs case-sensitive substring matching.
-func containsSubstring(s, substr string) bool {
-	return len(s) >= len(substr) && indexOfSubstring(s, substr) >= 0
-}
-
-// indexOfSubstring returns the index of substr in s, or -1 if not found.
-func indexOfSubstring(s, substr string) int {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return i
-		}
-	}
-	return -1
+	return ""
 }

@@ -336,3 +336,63 @@ func TestWriter_UpdateUnknownFieldNamesTheField(t *testing.T) {
 		assert.Contains(t, err.Error(), "unknown field: "+key)
 	}
 }
+
+func TestWriterUpdatePreservesUnrelatedSettings(t *testing.T) {
+	for ext, content := range map[string]string{
+		"yaml": "# local note\noutput:\n  width: 80 # width note\ncustom:\n  unicode: café\n",
+		"toml": "# local note\n[output]\nwidth = 80 # width note\n[custom]\nunicode = 'café'\n",
+		"json": `{"output":{"width":80},"custom":{"unicode":"café","large":1234567890123456789}}`,
+	} {
+		t.Run(ext, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config."+ext)
+			require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+			w := config.NewWriter(path)
+			require.NoError(t, w.Update("output.width", "97"))
+			require.NoError(t, w.Update("output.color", "always"))
+			require.NoError(t, w.Update("dotfile.translate", "false"))
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Contains(t, string(got), "café")
+			if ext == "json" {
+				require.Contains(t, string(got), "1234567890123456789")
+			} else {
+				require.Contains(t, string(got), "# local note")
+				require.Contains(t, string(got), "# width note")
+			}
+			require.NotContains(t, string(got), "directories")
+			cfg, err := config.LoadExtendedFromFile(path)
+			require.NoError(t, err)
+			require.Equal(t, 97, cfg.Output.Width)
+			require.Equal(t, "always", cfg.Output.Color)
+			require.False(t, cfg.Dotfile.Translate)
+		})
+	}
+}
+
+func TestUpgradeEveryFormatRemainsReadable(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, ext := range []string{"json", "toml", "yaml"} {
+		t.Run(ext, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config."+ext)
+			writer := config.NewWriter(path)
+			require.NoError(t, writer.WriteDefault(config.WriteOptions{Format: ext}))
+			require.NoError(t, writer.Update("output.width", "123"))
+			_, err := config.UpgradeConfig(path, true)
+			require.NoError(t, err)
+			cfg, err := config.LoadExtendedFromFile(path)
+			require.NoError(t, err)
+			require.Equal(t, 123, cfg.Output.Width)
+		})
+	}
+}
+
+func TestWriterRejectsUnreadableEditBeforeReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	original := []byte("output:\n  width: 71\n")
+	require.NoError(t, os.WriteFile(path, original, 0600))
+	err := config.NewWriter(path).Update("directories.target", "$DOT_UNDEFINED_TARGET_TEST")
+	require.ErrorContains(t, err, "DOT_UNDEFINED_TARGET_TEST")
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, original, got)
+}

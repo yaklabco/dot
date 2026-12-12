@@ -60,9 +60,19 @@ func TranslatePath(path string) string {
 //   - "deep/dot-config/nested/dot-file" -> "deep/.config/nested/.file"
 //   - "dot-vimrc" -> ".vimrc"
 func TranslatePathAll(path string) string {
+	return TranslatePathPrefix(path, "dot-")
+}
+
+// TranslatePathPrefix replaces the configured prefix in each path component.
+func TranslatePathPrefix(path, prefix string) string {
+	if prefix == "" {
+		return path
+	}
 	components := splitPathComponents(path)
 	for i, comp := range components {
-		components[i] = TranslateDotfile(comp)
+		if rest, ok := strings.CutPrefix(comp, prefix); ok && rest != "" && rest != "." {
+			components[i] = "." + rest
+		}
 	}
 	return filepath.Join(components...)
 }

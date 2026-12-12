@@ -374,7 +374,7 @@ var envSampleValues = map[string]string{
 	"logging.destination":            "stdout",
 	"logging.file":                   "/env/dot.log",
 	"symlinks.mode":                  "absolute",
-	"symlinks.folding":               "false",
+	"symlinks.folding":               "true",
 	"symlinks.overwrite":             "true",
 	"symlinks.backup":                "true",
 	"symlinks.backup_suffix":         ".orig",
@@ -536,4 +536,26 @@ symlinks:
 	assert.False(t, cfg.Dotfile.PackageNameMapping, "env false must override file true")
 	assert.False(t, cfg.Dotfile.Translate, "env false must override file true")
 	assert.False(t, cfg.Symlinks.Folding, "env false must override file true")
+}
+
+func TestLoadRejectsInvalidTypedOverrides(t *testing.T) {
+	for _, tc := range []struct{ variable, value string }{
+		{"DOT_OUTPUT_WIDTH", "mistake"},
+		{"DOT_DOTFILE_PACKAGE_NAME_MAPPING", "maybe"},
+		{"DOT_IGNORE_MAX_FILE_SIZE", "1.5"},
+		{"DOT_OPERATIONS_DRY_RUN", "0"},
+	} {
+		t.Run(tc.variable, func(t *testing.T) {
+			t.Setenv(tc.variable, tc.value)
+			_, err := config.NewLoader("dot", filepath.Join(t.TempDir(), "config.yaml")).LoadWithEnv()
+			require.ErrorContains(t, err, tc.variable)
+		})
+	}
+}
+
+func TestExplicitFalseDryRunOverridesConfiguredPreview(t *testing.T) {
+	t.Setenv("DOT_OPERATIONS_DRY_RUN", "true")
+	cfg, err := config.NewLoader("dot", filepath.Join(t.TempDir(), "config.yaml")).LoadWithFlags(map[string]any{"dry-run": false})
+	require.NoError(t, err)
+	require.False(t, cfg.Operations.DryRun)
 }

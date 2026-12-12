@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/yaklabco/dot/pkg/dot"
@@ -176,5 +178,24 @@ func TestNewRenderer_WithTableStyle(t *testing.T) {
 			require.True(t, ok, "Expected TableRenderer")
 			assert.Equal(t, tt.expected, tableRenderer.tableStyle)
 		})
+	}
+}
+
+func TestNarrowTablePreservesOrderAndFits(t *testing.T) {
+	for _, style := range []string{"simple", "default"} {
+		status := dot.Status{Packages: []dot.PackageInfo{{Name: "z-工具箱 " + strings.Repeat("名", 30), Recovered: true}, {Name: "a-first-alphabetically", IsHealthy: true}}}
+		r := &TableRenderer{width: 44, tableStyle: style}
+		var buf bytes.Buffer
+		require.NoError(t, r.RenderStatus(&buf, status))
+		output := buf.String()
+		for _, line := range strings.Split(output, "\n") {
+			if lipgloss.Width(line) > 44 {
+				t.Errorf("%s has %d cells: %s", style, lipgloss.Width(line), line)
+			}
+		}
+		assert.Less(t, strings.Index(output, "z-工具箱"), strings.Index(output, "a-first-alphabetically"))
+		assert.Contains(t, output, "unknown (recovered)")
+		assert.Equal(t, 30, strings.Count(output, "名"))
+		assert.Equal(t, "z-工具箱 "+strings.Repeat("名", 30), status.Packages[0].Name)
 	}
 }

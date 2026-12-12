@@ -155,11 +155,8 @@ func TestApplyBackupPolicy(t *testing.T) {
 		backupOp := outcome.Operations[0].(domain.FileBackup)
 		backupPath := backupOp.Backup.String()
 
-		// Format is <filename>.<pathTag>.<timestamp> where pathTag is a short
-		// hash of the conflict path and the timestamp format is YYYYMMDD-HHMMSS.
-		// Should look like: /backup/.bashrc.1a2b3c4d.20060102-150405
-		assert.Regexp(t, `/backup/.bashrc\.[0-9a-f]{8}\.\d{8}-\d{6}$`, backupPath,
-			"backup path should have path-hash and timestamp suffix")
+		assert.Regexp(t, `^/backup/\.bashrc\.[0-9a-f]{8}\.\d{8}-\d{6}\.[A-Z2-7]{26,}$`, backupPath,
+			"backup path should include the path hash, UTC timestamp and unique suffix")
 	})
 
 	t.Run("delete operation targets conflict path", func(t *testing.T) {
@@ -240,11 +237,9 @@ func TestBackupTimestampsUnique(t *testing.T) {
 		backupOp := outcome.Operations[0].(domain.FileBackup)
 		path := backupOp.Backup.String()
 
-		// Each path should be unique (or at least not duplicate within same second)
-		// Note: if tests run in same second, timestamps might collide
+		assert.False(t, backupPaths[path], "a second backup must not overwrite %s", path)
 		backupPaths[path] = true
 	}
 
-	// We expect at least some uniqueness (timestamps change over time)
-	assert.NotEmpty(t, backupPaths, "should generate backup paths")
+	assert.Len(t, backupPaths, 10)
 }

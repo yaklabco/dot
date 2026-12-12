@@ -262,9 +262,11 @@ func (pt *ProgressTracker) renderTracker(t *tracker) string {
 
 	// Progress bar
 	barWidth := 25
+	current := max(0, t.current)
 	var pct float64
 	if t.total > 0 {
-		pct = float64(t.current) / float64(t.total)
+		current = min(current, t.total)
+		pct = float64(current) / float64(t.total)
 	}
 	filled := int(pct * float64(barWidth))
 
@@ -293,7 +295,7 @@ func (pt *ProgressTracker) renderTracker(t *tracker) string {
 	} else if t.done {
 		result.WriteString(Success("Done"))
 	} else {
-		result.WriteString(fmt.Sprintf("%d/%d", t.current, t.total))
+		result.WriteString(fmt.Sprintf("%d/%d", current, t.total))
 	}
 
 	return result.String()

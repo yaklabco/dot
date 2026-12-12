@@ -2,7 +2,10 @@ package dot
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/yaklabco/dot/internal/domain"
@@ -42,6 +45,10 @@ func (s *ManifestService) Update(ctx context.Context, targetPath TargetPath, pac
 
 // UpdateWithSource updates the manifest with package information and source type.
 func (s *ManifestService) UpdateWithSource(ctx context.Context, targetPath TargetPath, packageDir string, packages []string, plan Plan, source manifest.PackageSource) error {
+	return s.update(ctx, targetPath, packageDir, packages, plan, source, nil)
+}
+
+func (s *ManifestService) update(ctx context.Context, targetPath TargetPath, packageDir string, packages []string, plan Plan, source manifest.PackageSource, mutate func(*manifest.Manifest) error) error {
 	// Load existing manifest (Load returns new manifest for not found case)
 	manifestResult := s.Load(ctx, targetPath)
 	if !manifestResult.IsOk() {
@@ -60,29 +67,15 @@ func (s *ManifestService) UpdateWithSource(ctx context.Context, targetPath Targe
 	}
 
 	for _, pkg := range packagesToUpdate {
-		// Extract links and backups from package operations
-		ops := plan.OperationsForPackage(pkg)
-		newLinks := s.extractLinksFromOperations(ops, targetPath.String())
-		deletedLinks := s.extractDeletedLinksFromOperations(ops, targetPath.String())
-		backups := s.extractBackupsFromOperations(ops)
-
-		// Links that already existed correctly produce no operations but are
-		// part of the managed state; record them alongside created links.
-		newLinks = append(newLinks, s.relativeLinkPaths(plan.SkippedLinksForPackage(pkg), targetPath.String())...)
-
-		// Merge with existing links: start from existing, remove deleted, add new
-		links := s.mergeLinks(m, pkg, newLinks, deletedLinks)
-
-		m.AddPackage(manifest.PackageInfo{
-			Name:        pkg,
-			InstalledAt: time.Now(),
-			LinkCount:   len(links),
-			Links:       links,
-			Backups:     backups,
-			Source:      source,
-			TargetDir:   targetPath.String(),
-			PackageDir:  filepath.Join(packageDir, pkg),
-		})
+		info := s.packageInfo(m, pkg, packageDir, targetPath, plan, source)
+		if plan.Metadata.Refresh && len(info.Links) == 0 && len(info.Backups) == 0 {
+			m.RemovePackage(pkg)
+			continue
+		}
+		if err := s.recordMembers(ctx, info, plan.OperationsForPackage(pkg), plan.SkippedLinksForPackage(pkg)); err != nil {
+			return err
+		}
+		m.AddPackage(info)
 
 		// Compute and store package hash
 		pkgPathStr := filepath.Join(packageDir, pkg)
@@ -98,8 +91,117 @@ func (s *ManifestService) UpdateWithSource(ctx context.Context, targetPath Targe
 		}
 	}
 
-	// Save manifest
+	if mutate != nil {
+		if err := mutate(&m); err != nil {
+			return err
+		}
+	}
 	return s.Save(ctx, targetPath, m)
+}
+
+func (s *ManifestService) packageInfo(m manifest.Manifest, pkg, packageDir string, targetPath TargetPath, plan Plan, source manifest.PackageSource) manifest.PackageInfo {
+	// Extract links and backups from package operations
+	ops := plan.OperationsForPackage(pkg)
+	newLinks := s.extractLinksFromOperations(ops, targetPath.String())
+	deletedLinks := s.extractDeletedLinksFromOperations(ops, targetPath.String())
+	backups := s.extractBackupsFromOperations(ops)
+
+	// Links that already existed correctly produce no operations but are
+	// part of the managed state; record them alongside created links.
+	newLinks = append(newLinks, s.relativeLinkPaths(plan.SkippedLinksForPackage(pkg), targetPath.String())...)
+
+	// Merge with existing links: start from existing, remove deleted, add new
+	links := s.mergeLinks(m, pkg, newLinks, deletedLinks)
+
+	previous, installed := m.GetPackage(pkg)
+	prior := previous.PriorBackups
+	for target, path := range previous.Backups {
+		if latest, replaced := backups[target]; !replaced {
+			backups[target] = path
+		} else if latest != path {
+			if prior == nil {
+				prior = make(map[string][]string)
+			}
+			prior[target] = append(prior[target], path)
+		}
+	}
+	installedAt := previous.InstalledAt
+	recovered := previous.Recovered
+	if installedAt.IsZero() {
+		installedAt = time.Now()
+		recovered = len(ops) == 0 && len(newLinks) > 0
+	}
+	packageSource := source
+	if installed && source == manifest.SourceManaged && previous.Source != "" {
+		packageSource = previous.Source
+	}
+	if slices.Contains(plan.Metadata.AdoptedPackages, pkg) {
+		packageSource = manifest.SourceAdopted
+	}
+	members := previous.Members
+	if plan.Metadata.Refresh {
+		links = newLinks
+		members = nil
+	}
+	if members == nil {
+		members = make(map[string]manifest.Member)
+	}
+	for _, deleted := range deletedLinks {
+		delete(members, deleted)
+	}
+	return manifest.PackageInfo{
+		Members:      members,
+		Name:         pkg,
+		InstalledAt:  installedAt,
+		Recovered:    recovered,
+		LinkCount:    len(links),
+		Links:        links,
+		Backups:      backups,
+		PriorBackups: prior,
+		Source:       packageSource,
+		TargetDir:    targetPath.String(),
+		PackageDir:   filepath.Join(packageDir, pkg),
+	}
+}
+
+func (s *ManifestService) recordMembers(ctx context.Context, info manifest.PackageInfo, ops []Operation, skipped []string) error {
+	root := info.PackageDir
+	for _, op := range ops {
+		if link, ok := op.(LinkCreate); ok {
+			path, _ := filepath.Rel(info.TargetDir, link.Target.String())
+			member, err := s.member(ctx, root, link.Source.String(), info.Source)
+			if err != nil {
+				return err
+			}
+			info.Members[path] = member
+		}
+	}
+	for _, target := range skipped {
+		path, _ := filepath.Rel(info.TargetDir, target)
+		dest, err := s.fs.ReadLink(ctx, target)
+		if err != nil {
+			return err
+		}
+		member, err := s.member(ctx, root, domain.LinkDestination(s.fs, target, dest), info.Source)
+		if err != nil {
+			return err
+		}
+		info.Members[path] = member
+	}
+	return nil
+}
+
+func (s *ManifestService) member(ctx context.Context, root, dest string, source manifest.PackageSource) (manifest.Member, error) {
+	rel, err := filepath.Rel(root, dest)
+	if err != nil || !filepath.IsLocal(rel) {
+		return manifest.Member{}, fmt.Errorf("link destination %q is outside package %q", dest, root)
+	}
+	member := manifest.Member{Path: rel, Adopted: source == manifest.SourceAdopted}
+	if fi, err := s.fs.Lstat(ctx, dest); err == nil {
+		member.Directory = fi.IsDir()
+		member.Symlink = fi.Mode()&os.ModeSymlink != 0
+	}
+	return member, nil
 }
 
 // RemovePackage removes a package from the manifest.

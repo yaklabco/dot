@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 
 	"github.com/yaklabco/dot/internal/cli/terminal"
@@ -13,12 +14,15 @@ import (
 
 // Pager handles paginated output for long content.
 type Pager struct {
+	width    int
 	output   io.Writer
 	pageSize int
 }
 
 // PagerConfig holds configuration for the pager.
 type PagerConfig struct {
+	// Width limits each rendered line in terminal cells. Zero detects the terminal.
+	Width int
 	// PageSize is the number of lines per page (0 = auto-detect from terminal height)
 	PageSize int
 	// Output is where paginated content is written
@@ -40,12 +44,16 @@ func NewPager(config PagerConfig) *Pager {
 		pageSize = GetTerminalHeight() - 2
 	}
 
-	// Ensure minimum page size
-	if pageSize < 5 {
-		pageSize = 20
+	if config.PageSize > 0 {
+		pageSize = max(5, pageSize)
 	}
-
+	pageSize = max(1, min(GetTerminalHeight()-2, pageSize))
+	width := config.Width
+	if width <= 0 || width > GetTerminalWidth() {
+		width = GetTerminalWidth()
+	}
 	return &Pager{
+		width:    width,
 		output:   config.Output,
 		pageSize: pageSize,
 	}
@@ -55,15 +63,14 @@ func NewPager(config PagerConfig) *Pager {
 // If not interactive (piped or redirected), content is displayed without pagination.
 // Supports spacebar/Enter for next page, up/down arrows for line scrolling, and 'q' to quit.
 func (p *Pager) Page(content string) error {
-	lines := strings.Split(content, "\n")
-
 	// If not interactive (piped output or not a terminal), just print everything
-	if !IsInteractive() {
+	if !terminal.IsInteractive() {
 		_, err := fmt.Fprint(p.output, content)
 		return err
 	}
 
-	// If content fits on screen, just print it
+	lines := p.rows(content)
+	// Account for soft wraps before deciding whether the page fits.
 	if len(lines) <= p.pageSize {
 		_, err := fmt.Fprint(p.output, content)
 		return err
@@ -71,6 +78,11 @@ func (p *Pager) Page(content string) error {
 
 	// Interactive pagination with keyboard controls
 	return p.pageInteractive(lines)
+}
+
+func (p *Pager) rows(content string) []string {
+	content = strings.TrimSuffix(strings.ReplaceAll(content, "\t", "    "), "\n")
+	return strings.Split(ansi.Hardwrap(content, p.width, true), "\n")
 }
 
 // pageInteractive handles interactive pagination with keyboard controls.
@@ -140,28 +152,20 @@ const (
 
 // clearStatusLine clears the status line without leaving blank lines.
 func (p *Pager) clearStatusLine() {
-	// Status line has format: \n\n[status content]
-	// We need to move back and clear all 3 lines (2 newlines + status)
-	// Move cursor to beginning of line, then up 2 lines
-	fmt.Fprint(p.output, "\r\033[2A")
-	// Clear from cursor to end of screen (removes both blank lines + status line)
-	fmt.Fprint(p.output, "\033[J")
-	// Add single newline so next page content continues properly
-	fmt.Fprint(p.output, "\n")
+	// Clear the blank line and prompt without erasing the last content row.
+	fmt.Fprint(p.output, "\r\033[1A\033[J")
 }
 
-// showStatusLine displays the pagination status and controls hint.
 func (p *Pager) showStatusLine(start, end, total int) {
-	percent := (end * 100) / total
-	status := fmt.Sprintf("\n\n%s [%d-%d/%d %d%%] Space/Enter: page down | ↑↓: scroll | q: quit %s",
-		Dim("───"),
-		start+1,
-		end,
-		total,
-		percent,
-		Dim("───"),
-	)
-	fmt.Fprint(p.output, status)
+	label := fmt.Sprintf("[%d-%d/%d %d%%]", start+1, end, total, (end*100)/total)
+	status := label + " Space/Enter: page down | ↑↓: scroll | q: quit"
+	if ansi.StringWidth(status) > p.width {
+		status = label + " Space: next | q: quit"
+	}
+	if ansi.StringWidth(status) > p.width {
+		status = "q: quit | Space: next"
+	}
+	fmt.Fprint(p.output, "\n\n", Dim(ansi.Truncate(status, p.width, "")))
 }
 
 // getKeyPress reads a single keypress from stdin in raw mode.
@@ -187,19 +191,14 @@ func (p *Pager) getKeyPress() pagerAction {
 	// Truncate buffer to actual bytes read for safe indexing
 	input := buf[:n]
 
-	// Need at least one byte
-	if len(input) < 1 {
-		return actionPageDown
-	}
+	return keyAction(input)
+}
 
-	// Handle single key presses
-	if input[0] == 'q' || input[0] == 'Q' {
+func keyAction(input []byte) pagerAction {
+	switch input[0] {
+	case 'q', 'Q', 3, 4:
 		return actionQuit
 	}
-	if input[0] == ' ' || input[0] == '\r' || input[0] == '\n' {
-		return actionPageDown
-	}
-
 	// Handle arrow key escape sequences: ESC [ [A-D]
 	if len(input) >= 3 && input[0] == 27 && input[1] == 91 {
 		switch input[2] {

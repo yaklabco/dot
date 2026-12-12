@@ -41,16 +41,17 @@ type ManifestLoader interface {
 
 // LinkHealthChecker defines the interface for checking link health.
 type LinkHealthChecker interface {
-	CheckLink(ctx context.Context, pkgName, linkPath, packageDir string) LinkHealthResult
+	CheckLink(ctx context.Context, pkgName, linkPath, packageDir, memberPath string) LinkHealthResult
 }
 
 // LinkHealthResult contains detailed health information for a single link.
 type LinkHealthResult struct {
-	IsHealthy  bool
-	IssueType  IssueType
-	Severity   domain.IssueSeverity
-	Message    string
-	Suggestion string
+	Expected, Actual string
+	IsHealthy        bool
+	IssueType        IssueType
+	Severity         domain.IssueSeverity
+	Message          string
+	Suggestion       string
 }
 
 // TargetPathCreator defines the interface for creating TargetPath.
@@ -101,4 +102,5 @@ type DiagnosticStats struct {
 	BrokenLinks   int
 	OrphanedLinks int
 	ManagedLinks  int
+	IgnoredLinks  int
 }

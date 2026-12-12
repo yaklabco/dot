@@ -116,19 +116,19 @@ readlink ~/.vim/.vimrc
 dot config set symlinks.backup true
 dot manage dot-vim
 
-# Backups are <filename>.<hash>.<timestamp> under <target>/.dot-backup
-ls ~/.dot-backup
-diff ~/.dot-backup/.vimrc.3f9a1c07.20260727-121603 ~/dotfiles/dot-vim/dot-vimrc
+# Show all retained backups including hidden files.
+dot -n unmanage dot-vim
+ls -a ~/.dot-backup
 ```
 
 2. **Adopt existing file**:
 ```bash
-dot adopt dot-vim ~/.vimrc
+dot adopt local-vim ~/.vim/.vimrc
 ```
 
-3. **Remove conflicting file**:
+3. **Move the conflicting file aside**
 ```bash
-rm ~/.vim/.vimrc
+mv -i ~/.vim/.vimrc ~/.vim/.vimrc.previous
 dot manage dot-vim
 ```
 
@@ -138,7 +138,7 @@ dot config set symlinks.overwrite true
 dot manage dot-vim
 ```
 
-There is no skip policy reachable from the CLI or the configuration file.
+During cloning, the bootstrap policy `on_conflict: skip` leaves conflicts in place.
 
 ### Package Not Found
 
@@ -206,21 +206,16 @@ dot remanage dot-vim dot-zsh dot-tmux
 The `remanage` command detects missing symlinks and recreates them even if the
 package content has not changed.
 
-2. **Fix target path if package moved**. All symlinks are absolute, so moving
-   the package directory breaks every link:
-```bash
-# Update package location in config
-dot config set directories.package /new/path
+2. **Check both ends of the link**. A relative link keeps working when
+   home and the repository move together with the same relative layout.
+   Absolute links still reference the original source. Use `readlink` and
+   `dot status` to inspect the actual and expected destinations.
 
-# Recreate links
-dot remanage dot-vim
-```
-
-3. **Remove and recreate** (if remanage doesn't fix it):
-```bash
-dot unmanage dot-vim
-dot manage dot-vim
-```
+3. **Check ownership before replacing a link**. Separate source and target
+   pairs have separate installation records. Restore the previous paths
+   if possible, then review `dot unmanage --dry-run` against the original
+   installation before changing the source. Keep any redirected links
+   and inspect their contents first.
 
 ## Manifest Issues
 
@@ -244,18 +239,10 @@ jq . ~/.local/share/dot/manifest/.dot-manifest.json
 
 **Solution**:
 
-There is no repair command. Delete the manifest and reinstall:
-
-```bash
-# Backup first
-cp ~/.local/share/dot/manifest/.dot-manifest.json /tmp/dot-manifest.bak
-
-# Remove
-rm ~/.local/share/dot/manifest/.dot-manifest.json
-
-# Reinstall packages
-dot manage dot-vim dot-zsh dot-tmux
-```
+Keep the original manifest, including records for other installations.
+Restore a known good copy if available. If you have no backup, inspect
+the links and retained packages before making any changes. Removing the
+manifest discards ownership, backup and restoration information.
 
 ### Manifest Out of Sync
 
@@ -267,10 +254,7 @@ dot doctor --detailed
 ```
 
 **Solution**:
-```bash
-# Remanage all packages. list emits an object, so address .packages[].
-dot remanage $(dot list --format json | jq -r '.packages[].name')
-```
+Use the [bulk recovery procedure](#recovery-procedure) for this repository.
 
 ## Configuration Issues
 
@@ -388,8 +372,10 @@ ignore:
     - "node_modules"
 ```
 
-4. **Disable the startup update check**, which adds up to three seconds per
-   invocation and is enabled by default:
+4. **Check background network activity**. Interactive release builds can
+   show a cached notice and refresh it without delaying local work.
+   Batch mode and nonterminal stderr skip startup checks. To disable
+   background checks on interactive runs, use this setting.
 ```yaml
 update:
   check_on_startup: false
@@ -441,11 +427,7 @@ xattr -d com.apple.quarantine /usr/local/bin/dot
 **Problem**: Symlinks broken after upgrade
 
 **Solution**:
-```bash
-# Remanage all packages
-cd ~/dotfiles
-dot remanage $(dot list --format json | jq -r '.packages[].name')
-```
+Use the [bulk recovery procedure](#recovery-procedure) for this repository.
 
 ### Windows Issues
 
@@ -524,8 +506,8 @@ mount | grep nfs
 **Cause**: Invalid JSON in manifest file
 
 **Solutions**:
-- There is no repair command. Delete and recreate:
-  `rm ~/.local/share/dot/manifest/.dot-manifest.json && dot manage ...`
+- Keep the damaged file and restore the last verified backup. Do not remove
+  records for other installations sharing that manifest.
 
 #### "broken symlink"
 
@@ -596,7 +578,7 @@ ls -la ~/
 jq . ~/.local/share/dot/manifest/.dot-manifest.json
 
 # 4. Verify symlinks
-find ~ -type l -ls
+dot doctor --detailed
 
 # 5. Check configuration and which file it came from
 dot config list
@@ -605,24 +587,39 @@ dot config path
 
 ### Recovery Procedure
 
+Run this as a Bash 4.4 or later script with `jq` installed. Start in the
+repository to repair. It preserves spaces and wildcards using a NUL
+separator and a quoted array. The script validates the entire selection
+before it attempts a repair. Remanaging keeps the ownership history and
+needs no uninstall or manual deletion of the manifest.
+
 ```bash
-# 1. Backup current state
-tar -czf ~/dot-backup-$(date +%Y%m%d).tar.gz \
-    ~/dotfiles ~/.local/share/dot/manifest
-
-# 2. Unmanage all packages
-dot unmanage --all --yes
-
-# 3. Clean manifest
-rm -f ~/.local/share/dot/manifest/.dot-manifest.json
-
-# 4. Reinstall
-cd ~/dotfiles
-dot manage $(ls -d */ | tr -d '/')
-
-# 5. Verify
-dot doctor
+set -euo pipefail
+selection="$(mktemp)"
+trap 'rm -f "$selection"' EXIT
+dot --dir . list --format json |
+    jq -ej '.packages[] | .name | select(type == "string") | ., "\u0000"' > "$selection"
+mapfile -d '' -t packages < "$selection"
+test "${#packages[@]}" -gt 0
+for pkg in "${packages[@]}"
+do
+    case "/$pkg/" in
+        *"/../"*|*"/./"*|*"//"*) exit 1 ;;
+    esac
+    if [[ ! -d "$pkg" ]]
+    then
+        printf 'Restore the missing package %s before continuing.\n' "$pkg" >&2
+        exit 1
+    fi
+done
+dot --dir . --dry-run remanage -- "${packages[@]}"
+dot --dir . remanage -- "${packages[@]}"
+dot --dir . doctor
 ```
+
+For a damaged or missing source, restore the directory before rerunning
+the script. Review a deliberate package removal independently with
+`dot --dir . unmanage --dry-run -- "editor tools"`.
 
 ## Getting Help
 
@@ -675,23 +672,22 @@ A: Limited support. Requires Developer Mode or administrator privileges. Symlink
 
 **Q: Can I use absolute and relative links together?**
 
-A: No. All symlinks are absolute. There is no per-package link-mode setting and
-no `.dotmeta` file; the only per-package file dot reads is `.dotignore`. The
-`symlinks.mode` configuration key is accepted but has no effect.
+New links use `symlinks.mode`, which defaults to `relative`. Set
+`DOT_SYMLINKS_MODE=absolute` for a single invocation. Existing healthy
+links can keep their current representation.
 
 **Q: What happens if I move my dotfiles directory?**
 
-A: Every link breaks, because links are absolute. Update the configured
-location and remanage all packages:
-
-```bash
-dot config set directories.package /new/path
-dot remanage $(dot list --format json | jq -r '.packages[].name')
-```
+Relative links still resolve if the source and home move together and
+their relative layout stays the same. For a new source location, inspect
+the old installation first. The manifest tracks the repository and target
+as a pair. Keep a backup, preview removal at the old paths and verify the
+new installation before retiring the original checkout.
 
 **Q: Can I nest packages?**
 
-A: No, packages must be top-level directories in package directory.
+Discovery lists top-level directories. Give an explicit relative name,
+such as `editors/vim`, for a nested package.
 
 **Q: Does dot follow symlinks in packages?**
 
@@ -714,4 +710,3 @@ target root. See [Command Reference](05-commands.md) for the mapping table.
 ## Navigation
 
 **[↑ Back to Main README](../../README.md)** | [User Guide Index](index.md) | [Documentation Index](../README.md)
-

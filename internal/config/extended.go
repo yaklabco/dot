@@ -57,7 +57,7 @@ type SymlinksConfig struct {
 	// Link mode: relative, absolute
 	Mode string `mapstructure:"mode" json:"mode" yaml:"mode" toml:"mode"`
 
-	// Enable directory folding optimization
+	// Deprecated: retained for existing files. The planner creates individual links.
 	Folding bool `mapstructure:"folding" json:"folding" yaml:"folding" toml:"folding"`
 
 	// Overwrite existing files when conflicts occur
@@ -240,7 +240,7 @@ func DefaultExtended() *ExtendedConfig {
 		},
 		Symlinks: SymlinksConfig{
 			Mode:         "relative",
-			Folding:      true,
+			Folding:      false,
 			Overwrite:    false,
 			Backup:       false,
 			BackupSuffix: ".bak",
@@ -419,19 +419,19 @@ func (c *ExtendedConfig) validateDirectories() error {
 }
 
 func (c *ExtendedConfig) validateLogging() error {
-	validLevels := []string{"DEBUG", "INFO", "WARN", "ERROR"}
+	validLevels := Choices("logging.level")
 	if !contains(validLevels, c.Logging.Level) {
 		return fmt.Errorf("logging.level: invalid log level %q (must be one of: %s)",
 			c.Logging.Level, strings.Join(validLevels, ", "))
 	}
 
-	validFormats := []string{"text", "json"}
+	validFormats := Choices("logging.format")
 	if !contains(validFormats, c.Logging.Format) {
 		return fmt.Errorf("logging.format: invalid log format %q (must be one of: %s)",
 			c.Logging.Format, strings.Join(validFormats, ", "))
 	}
 
-	validDestinations := []string{"stderr", "stdout", "file"}
+	validDestinations := Choices("logging.destination")
 	if !contains(validDestinations, c.Logging.Destination) {
 		return fmt.Errorf("logging.destination: invalid log destination %q (must be one of: %s)",
 			c.Logging.Destination, strings.Join(validDestinations, ", "))
@@ -445,7 +445,7 @@ func (c *ExtendedConfig) validateLogging() error {
 }
 
 func (c *ExtendedConfig) validateSymlinks() error {
-	validModes := []string{"relative", "absolute"}
+	validModes := Choices("symlinks.mode")
 	if !contains(validModes, c.Symlinks.Mode) {
 		return fmt.Errorf("symlinks.mode: invalid symlink mode %q (must be one of: %s)",
 			c.Symlinks.Mode, strings.Join(validModes, ", "))
@@ -495,13 +495,16 @@ func (c *ExtendedConfig) validateDotfile() error {
 }
 
 func (c *ExtendedConfig) validateOutput() error {
-	validFormats := []string{"text", "json", "yaml", "table"}
+	if !contains(Choices("output.table_style"), c.Output.TableStyle) {
+		return fmt.Errorf("output.table_style: invalid value %q, use default or simple", c.Output.TableStyle)
+	}
+	validFormats := Choices("output.format")
 	if !contains(validFormats, c.Output.Format) {
 		return fmt.Errorf("output.format: invalid output format %q (must be one of: %s)",
 			c.Output.Format, strings.Join(validFormats, ", "))
 	}
 
-	validColors := []string{"auto", "always", "never"}
+	validColors := Choices("output.color")
 	if !contains(validColors, c.Output.Color) {
 		return fmt.Errorf("output.color: invalid color mode %q (must be one of: %s)",
 			c.Output.Color, strings.Join(validColors, ", "))
@@ -528,7 +531,7 @@ func (c *ExtendedConfig) validateOperations() error {
 }
 
 func (c *ExtendedConfig) validatePackages() error {
-	validSortBy := []string{"name", "links", "date"}
+	validSortBy := Choices("packages.sort_by")
 	if !contains(validSortBy, c.Packages.SortBy) {
 		return fmt.Errorf("packages.sort_by: invalid sort field %q (must be one of: %s)",
 			c.Packages.SortBy, strings.Join(validSortBy, ", "))
@@ -543,7 +546,7 @@ func (c *ExtendedConfig) validateUpdate() error {
 			c.Update.CheckFrequency)
 	}
 
-	validPackageManagers := []string{"auto", "brew", "apt", "yum", "pacman", "dnf", "zypper", "manual"}
+	validPackageManagers := Choices("update.package_manager")
 	if !contains(validPackageManagers, c.Update.PackageManager) {
 		return fmt.Errorf("update.package_manager: invalid package manager %q (must be one of: %s)",
 			c.Update.PackageManager, strings.Join(validPackageManagers, ", "))

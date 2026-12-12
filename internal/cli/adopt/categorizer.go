@@ -56,6 +56,17 @@ func categorizeFile(name string) string {
 	return "misc"
 }
 
+// AvailableName gives a safe default when a filename would use a reserved name.
+func AvailableName(name string) string {
+	switch strings.ToLower(name) {
+	case ".dot", "dot":
+		return "dot-files"
+	case "dot-config", ".config":
+		return "config-files"
+	}
+	return name
+}
+
 // suggestPackageName suggests a package name based on the file/directory.
 func suggestPackageName(name string, category string) string {
 	base := filepath.Base(name)
@@ -107,7 +118,7 @@ func suggestPackageName(name string, category string) string {
 	}
 
 	// Default: use the name itself (cleaned)
-	return suggested
+	return AvailableName(suggested)
 }
 
 // GroupByCategory groups candidates by their suggested package names.

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -40,6 +41,9 @@ const (
 
 	// OpKindDirCopy recursively copies a directory.
 	OpKindDirCopy
+
+	// OpKindWriteLayout records portable adoption paths.
+	OpKindWriteLayout
 )
 
 // String returns the string representation of an OperationKind.
@@ -63,6 +67,8 @@ func (k OperationKind) String() string {
 		return "FileDelete"
 	case OpKindDirCopy:
 		return "DirCopy"
+	case OpKindWriteLayout:
+		return "WriteLayout"
 	default:
 		return "Unknown"
 	}
@@ -136,6 +142,16 @@ func (op LinkCreate) Dependencies() []Operation {
 
 func (op LinkCreate) Execute(ctx context.Context, fs FS) error {
 	return fs.Symlink(ctx, op.Source.String(), op.Target.String())
+}
+
+// ExecuteRelative keeps the source absolute for planning and ownership checks,
+// then stores the link relative to the directory that contains it.
+func (op LinkCreate) ExecuteRelative(ctx context.Context, fs FS) error {
+	source, err := filepath.Rel(LinkParent(fs, op.Target.String()), op.Source.String())
+	if err != nil {
+		return fmt.Errorf("compute relative link for %s: %w", op.Target.String(), err)
+	}
+	return fs.Symlink(ctx, source, op.Target.String())
 }
 
 func (op LinkCreate) Rollback(ctx context.Context, fs FS) error {
@@ -537,34 +553,19 @@ func (op FileMove) Execute(ctx context.Context, fs FS) error {
 // copyAndDelete performs a cross-device move by copying then deleting.
 func (op FileMove) copyAndDelete(ctx context.Context, fs FS) error {
 	// Check if source is a directory or file
-	info, err := fs.Stat(ctx, op.Source.String())
+	info, err := fs.Lstat(ctx, op.Source.String())
 	if err != nil {
 		return fmt.Errorf("stat source for cross-device move: %w", err)
 	}
 
-	if info.IsDir() {
-		// Handle directory move
-		if err := copyDirRecursiveHelper(ctx, fs, op.Source.String(), op.Dest.String()); err != nil {
-			return fmt.Errorf("copy directory for cross-device move: %w", err)
-		}
-	} else {
-		// Handle file move
-		data, err := fs.ReadFile(ctx, op.Source.String())
-		if err != nil {
-			return fmt.Errorf("read source for cross-device move: %w", err)
-		}
-
-		// Write to destination with same permissions
-		if err := fs.WriteFile(ctx, op.Dest.String(), data, info.Mode().Perm()); err != nil {
-			return fmt.Errorf("write dest for cross-device move: %w", err)
-		}
+	if err := publishCopy(ctx, fs, op.Source.String(), op.Dest.String(), info.Mode()); err != nil {
+		return fmt.Errorf("copy for cross-device move: %w", err)
 	}
 
-	// Remove source (works for both files and directories)
+	// RemoveAll can fail after deleting some children. The published copy
+	// may now be the only complete version, including during rollback.
 	if err := fs.RemoveAll(ctx, op.Source.String()); err != nil {
-		// Try to clean up the destination
-		_ = fs.RemoveAll(ctx, op.Dest.String())
-		return fmt.Errorf("remove source for cross-device move: %w", err)
+		return fmt.Errorf("could not finish removing %q. Complete copy retained at %q: %w", op.Source.String(), op.Dest.String(), err)
 	}
 
 	return nil
@@ -664,13 +665,7 @@ func (op FileBackup) Dependencies() []Operation {
 
 func (op FileBackup) Execute(ctx context.Context, fs FS) error {
 	// Get source file info to preserve permissions
-	info, err := fs.Stat(ctx, op.Source.String())
-	if err != nil {
-		return err
-	}
-
-	// Read source file data
-	data, err := fs.ReadFile(ctx, op.Source.String())
+	info, err := fs.Lstat(ctx, op.Source.String())
 	if err != nil {
 		return err
 	}
@@ -682,8 +677,8 @@ func (op FileBackup) Execute(ctx context.Context, fs FS) error {
 		return fmt.Errorf("creating backup directory %s: %w", backupDir, err)
 	}
 
-	// Write backup with same permissions as source
-	return fs.WriteFile(ctx, op.Backup.String(), data, info.Mode())
+	// Publish a complete copy only if the backup path is still free.
+	return publishCopy(ctx, fs, op.Source.String(), op.Backup.String(), info.Mode())
 }
 
 func (op FileBackup) Rollback(ctx context.Context, fs FS) error {
@@ -698,6 +693,13 @@ func (op FileBackup) Rollback(ctx context.Context, fs FS) error {
 			return fmt.Errorf("preserving backup %s: original %s no longer exists", backup, source)
 		}
 		return fmt.Errorf("lstat %s during backup rollback: %w", source, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		from, fromErr := fs.ReadLink(ctx, source)
+		to, toErr := fs.ReadLink(ctx, backup)
+		if fromErr == nil && toErr == nil && from == to {
+			return fs.Remove(ctx, backup)
+		}
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("preserving backup %s: original %s is not a regular file", backup, source)
@@ -801,7 +803,7 @@ func (op FileDelete) Rollback(ctx context.Context, fs FS) error {
 	if err := fs.WriteFile(ctx, path, data, info.Mode().Perm()); err != nil {
 		return fmt.Errorf("restore %s from backup %s: %w", path, backup, err)
 	}
-	return nil
+	return preserveMode(ctx, fs, path, info.Mode())
 }
 
 func (op FileDelete) String() string {
@@ -855,12 +857,19 @@ func (op DirCopy) Dependencies() []Operation {
 }
 
 func (op DirCopy) Execute(ctx context.Context, fs FS) error {
-	return copyDirRecursiveHelper(ctx, fs, op.Source.String(), op.Dest.String())
+	info, err := fs.Lstat(ctx, op.Source.String())
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("expected directory at %q", op.Source.String())
+	}
+	return publishCopy(ctx, fs, op.Source.String(), op.Dest.String(), info.Mode())
 }
 
 func (op DirCopy) Rollback(ctx context.Context, fs FS) error {
 	// Remove the destination directory
-	return fs.RemoveAll(ctx, op.Dest.String())
+	return removeCopy(ctx, fs, op.Dest.String())
 }
 
 func (op DirCopy) String() string {
@@ -878,19 +887,88 @@ func (op DirCopy) Equals(other Operation) bool {
 	return op.Source.Equals(o.Source) && op.Dest.Equals(o.Dest)
 }
 
-// copyDirRecursiveHelper recursively copies a directory and all its contents.
-// This is a package-level helper used by both FileMove and DirCopy operations.
-func copyDirRecursiveHelper(ctx context.Context, fs FS, src, dst string) error {
-	// Create destination directory
-	srcInfo, err := fs.Stat(ctx, src)
+// A failed operation never enters the executor's checkpoint. Keep incomplete
+// copies out of the live path so an earlier unlink can always be reversed.
+func publishCopy(ctx context.Context, fs FS, src, dst string, mode os.FileMode) (err error) {
+	stage := filepath.Join(filepath.Dir(dst), ".dot-copy-"+rand.Text())
+	if err := makeCopyDir(ctx, fs, stage, mode); err != nil {
+		return err
+	}
+	defer func() {
+		cleanup := context.WithoutCancel(ctx)
+		if err != nil {
+			if cleanupErr := removeCopy(cleanup, fs, stage); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove incomplete copy %q: %w", stage, cleanupErr))
+			}
+		} else if !mode.IsDir() {
+			// Only files need a separate staging container.
+			_ = fs.Remove(cleanup, stage)
+		}
+	}()
+	tmp := stage
+	if mode.IsDir() {
+		// A read-only directory can be renamed within its parent, but
+		// moving it between parents can require changing its ".." entry.
+		err = copyDirContents(ctx, fs, src, stage, mode)
+	} else {
+		tmp = filepath.Join(stage, "copy")
+		err = copyFileMember(ctx, fs, src, tmp, mode)
+	}
 	if err != nil {
 		return err
 	}
-	if err := fs.Mkdir(ctx, dst, srcInfo.Mode().Perm()); err != nil {
+	if _, err := fs.Lstat(ctx, dst); err == nil {
+		return fmt.Errorf("cannot publish copy at %q: %w", dst, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	return fs.Rename(ctx, tmp, dst)
+}
 
-	// Read source directory entries
+// Only apply this to our own disposable copies. A restored read-only
+// directory may need its write bit back before rollback can remove children.
+func removeCopy(ctx context.Context, fs FS, path string) error {
+	err := fs.RemoveAll(ctx, path)
+	if !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	if err := allowCopyCleanup(ctx, fs, path); err != nil {
+		return err
+	}
+	return fs.RemoveAll(ctx, path)
+}
+
+func allowCopyCleanup(ctx context.Context, fs FS, path string) error {
+	info, err := fs.Lstat(ctx, path)
+	if err != nil || !info.IsDir() {
+		return err
+	}
+	if err := preserveMode(ctx, fs, path, 0700); err != nil {
+		return err
+	}
+	entries, err := fs.ReadDir(ctx, path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if err := allowCopyCleanup(ctx, fs, filepath.Join(path, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func makeCopyDir(ctx context.Context, fs FS, dst string, mode os.FileMode) error {
+	// Populate privately, then apply the final mode after the last write.
+	if _, ok := fs.(modeChanger); ok || !mode.IsDir() {
+		return fs.Mkdir(ctx, dst, 0700)
+	}
+	return fs.Mkdir(ctx, dst, mode.Perm())
+}
+
+func copyDirContents(ctx context.Context, fs FS, src, dst string, mode os.FileMode) error {
 	entries, err := fs.ReadDir(ctx, src)
 	if err != nil {
 		return err
@@ -898,31 +976,60 @@ func copyDirRecursiveHelper(ctx context.Context, fs FS, src, dst string) error {
 
 	// Copy each entry
 	for _, entry := range entries {
-		srcPath := src + "/" + entry.Name()
-		dstPath := dst + "/" + entry.Name()
+		srcPath := filepath.Join(src, entry.Name())
+		dstPath := filepath.Join(dst, entry.Name())
 
-		if entry.IsDir() {
-			// Recursively copy subdirectory
-			if err := copyDirRecursiveHelper(ctx, fs, srcPath, dstPath); err != nil {
+		info, err := fs.Lstat(ctx, srcPath)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := makeCopyDir(ctx, fs, dstPath, info.Mode()); err != nil {
 				return err
 			}
-		} else {
-			// Copy file
-			data, err := fs.ReadFile(ctx, srcPath)
-			if err != nil {
+			if err := copyDirContents(ctx, fs, srcPath, dstPath, info.Mode()); err != nil {
 				return err
 			}
-
-			info, err := fs.Stat(ctx, srcPath)
-			if err != nil {
-				return err
-			}
-
-			if err := fs.WriteFile(ctx, dstPath, data, info.Mode().Perm()); err != nil {
-				return err
-			}
+		} else if err := copyFileMember(ctx, fs, srcPath, dstPath, info.Mode()); err != nil {
+			return err
 		}
 	}
 
+	return preserveMode(ctx, fs, dst, mode)
+}
+
+// Copy symlinks as links. Following one here could copy unrelated contents
+// and would change the restored directory's behavior.
+func copyFileMember(ctx context.Context, fs FS, src, dst string, mode os.FileMode) error {
+	if mode&os.ModeSymlink != 0 {
+		target, err := fs.ReadLink(ctx, src)
+		if err != nil {
+			return err
+		}
+		return fs.Symlink(ctx, target, dst)
+	}
+	if !mode.IsRegular() {
+		return fmt.Errorf("unsupported source file type at %q", src)
+	}
+	data, err := fs.ReadFile(ctx, src)
+	if err != nil {
+		return err
+	}
+	if err := fs.WriteFile(ctx, dst, data, mode.Perm()); err != nil {
+		return err
+	}
+	return preserveMode(ctx, fs, dst, mode)
+}
+
+type modeChanger interface {
+	Chmod(context.Context, string, os.FileMode) error
+}
+
+// The OS applies a process umask to new paths. In-memory filesystems
+// preserve the supplied permissions without a follow-up chmod.
+func preserveMode(ctx context.Context, fs FS, path string, mode os.FileMode) error {
+	if changer, ok := fs.(modeChanger); ok {
+		return changer.Chmod(ctx, path, mode.Perm())
+	}
 	return nil
 }

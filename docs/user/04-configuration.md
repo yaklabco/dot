@@ -1,200 +1,130 @@
 # Configuration Reference
 
-Complete reference for configuring dot.
+Use `dot config list` to see each setting, its value and where it came from.
+To check one value, ask for its origin.
+
+```sh
+dot config get directories.package --show-origin
+dot config get directories.target --show-origin
+dot config path
+```
 
 ## Configuration Sources
 
 ### Precedence Order (Highest to Lowest)
 
-1. Command-line flags: `--dir`, `--target`, `--ignore`, and so on.
-2. Environment variables with the `DOT_` prefix (only the keys listed under Environment Variables).
-3. Repository config: `<packageDir>/.config/dot/config.yaml`.
-4. User config: `$DOT_CONFIG`, else `$XDG_CONFIG_HOME/dot/config.yaml`, else `~/.config/dot/config.yaml`.
-5. Built-in defaults.
+For each key, dot uses the first applicable value in this list.
 
-Levels 3 and 4 are not layered. If a repository config is found it is used in full and the user
-config is not read at all. See [Repository Configuration](repository-config.md).
+1. An explicit command-line flag, including `--dry-run=false` and `--target "$HOME"`.
+2. A nonempty `DOT_` environment variable for the key.
+3. [Repository configuration](repository-config.md) under `<packageDir>/.config/dot/`.
+4. The user configuration selected by `DOT_CONFIG` or the user config directory.
+5. The built-in default.
+
+A repository file can change just one key. The remaining keys still inherit user settings.
+The repeatable `--ignore` option appends patterns to the configured list.
+
+### Package directory
+
+The package root must be selected before dot can read a repository file. The first match wins.
+
+| Priority | Source |
+|---|---|
+| 1 | `--dir` or `-d`, including a literal `.` |
+| 2 | `DOT_PACKAGE_DIR` |
+| 3 | The nearest `.dotbootstrap.yaml` in the working directory or its ancestors. Discovery stops at the home directory or filesystem root. |
+| 4 | `DOT_DIRECTORIES_PACKAGE` |
+| 5 | `directories.package` in the user file |
+| 6 | The current working directory |
+
+The repository cannot redirect its own package root. To check the choice while previewing
+an operation, run `dot -v --dry-run manage dot-vim`. The diagnostic output includes the
+source, target and configuration paths.
 
 ## Configuration File Locations
 
-On Linux and macOS the file is `$XDG_CONFIG_HOME/dot/config.yaml`, defaulting to
-`~/.config/dot/config.yaml`. On Windows it is `%AppData%\dot\config.yaml`, resolved through
-`os.UserConfigDir`. Set `DOT_CONFIG` to point at any other path.
-
-There is no `.dotrc` file and no system-wide `/etc/dot/config.yaml`.
+The user directory on Linux and macOS is `$XDG_CONFIG_HOME/dot`, usually `~/.config/dot`.
+On Windows the default is `%AppData%\dot`. Set `DOT_CONFIG` to select a specific user file.
+The repository file lives under `.config/dot` in the selected package directory.
 
 ## Supported Formats
 
-dot accepts YAML, JSON, and TOML, detected by file extension. The default lookup path is always
-`config.yaml`; to use JSON or TOML, set `DOT_CONFIG` to the file explicitly. `dot config init
---format json` writes `config.json` next to the default path, which is not read unless `DOT_CONFIG`
-points at it.
-
-All examples below use YAML format.
+Each directory can contain one of `config.yaml`, `config.yml`, `config.json` or `config.toml`.
+When several files match, dot asks you to select one. Use `DOT_CONFIG` to disambiguate
+user files and keep one configuration file in the repository.
 
 ## Configuration Management
 
 ### Creating Configuration
 
-Create a new configuration file with defaults:
-
-```bash
+```sh
 dot config init
+dot --dry-run config init --scope repo --format toml
 ```
 
-This creates `~/.config/dot/config.yaml` with default values and documentation comments.
-
-Options:
-- `--force`, `-f`: Overwrite existing configuration
-- `--yes`, `-y`: Alias for `--force`
-- `--format`: Specify format (yaml, json, toml; default yaml)
-
-The generated file covers the commonly edited keys. It omits `ignore.per_package_ignore`,
-`ignore.max_file_size`, `ignore.interactive_large_files`, `dotfile.package_name_mapping`,
-`output.table_style`, and the `update` and `network` sections; add them by hand if needed.
-
-### Upgrading Configuration
-
-When upgrading dot to a new version, configuration files may need updating to include new fields or
-migrate deprecated options.
-
-#### Automatic Upgrade
-
-Upgrade your configuration safely:
-
-```bash
-dot config upgrade
-```
-
-The upgrade process:
-
-1. **Creates backup**: Timestamped backup saved to `~/.config/dot/backups/`
-2. **Merges configuration**: Preserves your customizations while adding new fields
-3. **Migrates deprecated fields**: Converts old patterns to new syntax
-4. **Validates result**: Ensures upgraded config is valid before saving
-5. **Cleans old backups**: Keeps last 5 backups automatically
-
-#### Skipping the Prompt
-
-```bash
-dot config upgrade --force
-dot config upgrade --yes
-```
-
-#### What Gets Preserved
-
-During upgrade, your customizations are preserved:
-
-- Directory paths
-- Logging settings
-- Symlink modes and options
-- Custom ignore patterns
-- All user-modified values
-
-#### What Gets Added
-
-New configuration fields from the latest version are added with their defaults.
-
-#### Deprecated Field Migration
-
-**Example**: `ignore.overrides` becomes a negation entry in `ignore.patterns`.
-
-```yaml
-# Before upgrade
-ignore:
-  patterns:
-    - "*.log"
-  overrides:
-    - "important.conf"
-
-# After upgrade
-ignore:
-  patterns:
-    - "*.log"
-    - "!important.conf"  # Migrated from overrides
-  overrides:  # Left in place, but inert
-    - "important.conf"
-```
-
-The original `overrides` list is not removed by the migration. It has no effect on matching; only
-the negation entry in `patterns` does.
-
-#### Backup Management
-
-Backups are stored in `~/.config/dot/backups/` with format:
-
-```
-YYYYMMDD-HHMMSS-config.bak
-```
-
-Example: `20241110-153045-config.bak`
-
-The last 5 backups are automatically retained. Older backups are cleaned up after each successful
-upgrade.
-
-#### Manual Rollback
-
-If needed, restore from a backup:
-
-```bash
-cp ~/.config/dot/backups/20241110-153045-config.bak ~/.config/dot/config.yaml
-```
-
-#### Upgrade Header
-
-Upgraded configuration files include a header with upgrade information:
-
-```yaml
-# Dot Configuration
-# Upgraded on 2024-11-10 15:30:45
-# Backup saved to: /home/user/.config/dot/backups/20241110-153045-config.bak
-#
-
-directories:
-  package: "."
-  # ... rest of configuration
-```
+A new configuration defaults to YAML with comments. Use `--format json` or `--format toml`
+when creating a new file. Later commands continue using that format. Replacing an existing
+file with defaults requires `--force` or `--yes`.
 
 ### Viewing Configuration
 
-View current configuration:
-
-```bash
-dot config list
+```sh
+dot --dir ~/dotfiles config path --scope repo
+dot --dir ~/dotfiles config list --format json --show-origin
+dot --dir ~/dotfiles config get dotfile.package_name_mapping --show-origin
+dot --dir ~/dotfiles config list --scope repo --file-only
+dot config get directories.package --scope user --file-only
 ```
 
-Get a specific value:
+`config path` lists active files and the writable destination separately.
+By default, `get` and `list` show the resolved values for this invocation, including global
+options. The text listing labels each source and flags unsupported options. For JSON or
+YAML, `--show-origin` adds a `sources` map beside `values`.
 
-```bash
-dot config get directories.package
-```
-
-Show configuration file path:
-
-```bash
-dot config path
-```
+Use `--file-only` to inspect just the selected file before defaults, path expansion or
+overrides. An unset key fails a file-only lookup. The default scope is `user`.
+Choose `--scope repo` for the selected repository.
 
 ### Modifying Configuration
 
-Set a specific value:
-
-```bash
+```sh
 dot config set directories.package ~/dotfiles
+dot --dir ~/dotfiles config set --scope repo dotfile.package_name_mapping false
+dot --dry-run config set output.width 100
 ```
 
-`dot config set` and `dot config upgrade` rewrite the whole file, but they read it verbatim first,
-so a `~` or `$VAR` you wrote by hand is written back unchanged. A repository config shared across
-machines stays portable through both commands.
+`config set` creates a missing file with just the requested setting. When editing an
+existing file, it keeps unrelated settings, comments and unexpanded paths. Formatting can
+change. If another source still wins, dot warns you and identifies that source.
+All keys shown in the reference are available to `get`, `set` and shell completion.
+Unsupported keys remain readable for compatibility.
 
-`dot config list` and `dot config get` report expanded values, which is the quickest way to confirm
-where a path actually resolves.
+### Upgrading Configuration
+
+```sh
+dot --dry-run config upgrade
+dot config upgrade
+dot --batch config upgrade --yes
+```
+
+An upgrade rewrites the selected file with the current defaults and existing known values.
+It converts deprecated `ignore.overrides` entries into negated patterns in `ignore.patterns`.
+Comments and unrecognized fields may be removed. Use `config set` for individual edits.
+
+Before upgrading, dot saves the original bytes in `$XDG_CONFIG_HOME/dot/backups`,
+usually `~/.config/dot/backups`. Each backup has a UTC timestamp and a unique suffix.
+An upgrade validates the replacement with the normal configuration reader, then
+replaces the file atomically. YAML and TOML include a comment header. JSON stays valid JSON.
+After a successful upgrade, dot keeps the five newest backups.
+
+To restore a version, copy the backup named in the upgrade output over the corresponding
+writable file shown by `config path`. Check the result with `config list --file-only`.
+Use the same `--scope` throughout.
 
 ## Configuration Options
 
-Configuration is organised into sections. Keys are given as `section.field`. There is no flat
-top-level key namespace: a key written outside its section is parsed, discarded without warning,
-and the default silently remains in effect. Confirm every edit with `dot config list`.
+Use `section.field` for the CLI. In a file, nest each field under its section.
+Unknown fields in a file are ignored by the configuration reader.
 
 ### directories
 
@@ -204,24 +134,17 @@ and the default silently remains in effect. Confirm every edit with `dot config 
 | `directories.target` | string | the user's home directory |
 | `directories.manifest` | string | `<XDG_DATA_HOME>/dot/manifest`, usually `$HOME/.local/share/dot/manifest` |
 
-**Path values are expanded when the configuration is loaded.** A leading `~` resolves to your home
-directory and `$VAR` or `${VAR}` references resolve from the environment, so `package: ~/.dotfiles`
-and `manifest: $XDG_DATA_HOME/dot/manifest` both work and stay portable across machines. Expansion
-applies to path-typed values only: `directories.package`, `directories.target`,
-`directories.manifest`, `symlinks.backup_dir`, and `logging.file`. Pattern and prefix values such
-as `ignore.patterns` and `dotfile.prefix` are matched verbatim, tilde and all.
+**Path values are expanded when the configuration is loaded.** A leading `~` or `~/` resolves
+to your home directory. Dot expands `$VAR` and `${VAR}` references and names any missing
+variable in an error. These rules apply to `directories.package`, `directories.target`,
+`directories.manifest`, `symlinks.backup_dir` and `logging.file`. Pattern and prefix values
+such as `ignore.patterns` and `dotfile.prefix` are matched verbatim.
 
-Three details are worth knowing:
-
-- A variable that is not set is an error naming the variable, unlike a shell, where
-  `package: $UNSET_VAR/dotfiles` would quietly become `/dotfiles`.
-- Only a leading `~` or `~/` is a home reference. `~alice/.dotfiles` is left alone, and so is a
-  tilde anywhere but the start.
-- In YAML, an unquoted `target: ~` is null rather than a string; it leaves the key unset and the
-  default applies. Write `target: "~"` when you mean the home directory.
+In YAML, an unquoted `target: ~` is null and leaves the key unset. Write `target: "~"`
+for the home directory. A named user path such as `~alice/.dotfiles` stays literal.
 
 Relative paths in `directories.package` are resolved from the working directory. The manifest is a
-single JSON file, `.dot-manifest.json`, inside `directories.manifest`; by default that is
+single JSON file, `.dot-manifest.json`, inside `directories.manifest`. It defaults to
 `$HOME/.local/share/dot/manifest/.dot-manifest.json`. It tracks installed packages, their links,
 and content hashes for incremental updates.
 
@@ -234,36 +157,31 @@ and content hashes for incremental updates.
 | `logging.destination` | string | `stderr` | `stderr`, `stdout`, `file` |
 | `logging.file` | string | `~/.local/state/dot/dot.log` | any path |
 
-`logging.file` applies only when `logging.destination` is `file`.
+Use `logging.format: json` or `--log-json` for one JSON diagnostic per line on stderr.
+Requested data stays on stdout. Use `-v` for resolution details and `-vv` for debug output.
+`logging.level`, `logging.destination` and `logging.file` are stored for compatibility
+and have no runtime effect.
 
 ### symlinks
 
 | Key | Type | Default | Valid values |
 |-----|------|---------|--------------|
 | `symlinks.mode` | string | `relative` | `relative`, `absolute` |
-| `symlinks.folding` | bool | `true` | |
+| `symlinks.folding` | bool | `false` | Deprecated and unsupported |
 | `symlinks.overwrite` | bool | `false` | |
 | `symlinks.backup` | bool | `false` | |
 | `symlinks.backup_suffix` | string | `.bak` | |
 | `symlinks.backup_dir` | string | unset | any path |
 
-**`symlinks.mode` currently has no effect.** It is validated, stored, and reported by
-`dot config list`, but the CLI never passes it to the planner; created symlinks always point at an
-absolute path regardless of this setting.
+By default, a new link points to its source relative to the link's parent directory.
+Choose `absolute` to store the full source path. Directory folding is deprecated and
+unsupported. Dot creates individual file links. Upgrades preserve an explicit
+`folding: true` in existing files for compatibility.
 
-**`symlinks.folding` currently has no effect.** It is validated and reported, but nothing in the
-planner or the pipeline reads it; directory folding behaviour does not change when it is set to
-`false`.
-
-Conflict handling is expressed by two booleans, not by a policy name. `symlinks.overwrite: true`
-replaces conflicting files. `symlinks.backup: true` moves them aside first. With both false, a
-conflict is reported and the operation stops. `symlinks.overwrite` wins if both are set. There is
-no `skip` policy.
-
-When backups are taken, files are written to `symlinks.backup_dir`, defaulting to
-`<target>/.dot-backup`, which is created on demand. Backup filenames have the form
-`<filename>.<8-hex-digest-of-full-source-path>.<YYYYMMDD-HHMMSS>`, which makes them collision-free
-across packages. `symlinks.backup_suffix` is not applied to conflict backups.
+By default, dot stops at a conflict. Set `symlinks.backup` to move a conflicting file
+aside first. Backups go into `symlinks.backup_dir` or `<target>/.dot-backup`.
+`symlinks.backup_suffix` is unsupported. Enabling `symlinks.overwrite` takes precedence
+over backup and replaces conflicting files. Preview the plan before applying it.
 
 ### ignore
 
@@ -313,7 +231,11 @@ ignore:
 ```
 
 `ignore.per_package_ignore` enables reading a `.dotignore` file from the root of each package
-directory. Only that one file is read; there is no inheritance from parent or child directories.
+directory. Dot reads only that file. The last matching pattern wins. Dot checks the built-in
+defaults first, then `ignore.patterns`, then `--ignore`, and finally the package's `.dotignore`.
+A negation in the package can therefore include a file excluded on the command line. Preview the
+deciding rule with `dot -nv manage mypackage`. Use `dot --no-dotignore --ignore '*.tmp' manage mypackage`
+to exclude temporary files for one run regardless of the package rules.
 
 `ignore.max_file_size` filters by size in bytes; `0` disables size filtering. Files exceeding the
 limit are prompted for in interactive mode and skipped in batch mode. Command-line flags accept
@@ -325,7 +247,7 @@ dot manage mypackage --max-file-size 100MB
 
 `ignore.interactive_large_files` controls prompting. When `true` and running in a TTY, dot asks
 whether to include each oversized file. When `false`, or under `--batch`, or when not attached to a
-TTY, oversized files are skipped silently.
+TTY, dot skips oversized files and reports their count. Use `-v` to see the paths and sizes.
 
 **Built-in Default Patterns** (`ignore.use_defaults: true`):
 
@@ -341,6 +263,10 @@ desktop.ini
 .TemporaryItems
 .dotignore
 .dotbootstrap.yaml
+.env
+.env.*
+dot-env
+dot-env.*
 .gnupg
 .ssh/*.pem
 .ssh/id_*
@@ -378,21 +304,18 @@ negation, and size filtering.
 | `dotfile.prefix` | string | `dot-` |
 | `dotfile.package_name_mapping` | bool | `true` |
 
-With `dotfile.translate` enabled, a leading `dot-` in a source name becomes a leading `.` in the
-target name.
-
-`dotfile.package_name_mapping` selects between the two supported repository layouts. Both are
-fully supported; pick the one that matches how your repository is organised.
+When `dotfile.translate` is enabled, dot replaces the leading `dotfile.prefix` with a
+period. For example, `prefix: hidden-` turns `hidden-settings` into `.settings`.
+`dotfile.package_name_mapping` selects the layout.
 
 **Name-mapped layout** (`package_name_mapping: true`, the default). The package name determines the
-target directory:
+target directory.
 
 - Package `dot-vim` installs into `~/.vim/`
 - Package `dot-gnupg` installs into `~/.gnupg/`
 - Package `config` installs into `~/config/`
 
-This removes a level of nesting inside the repository: `dot-gnupg/gpg.conf` links to
-`~/.gnupg/gpg.conf`, and the package directory holds only the files themselves.
+For example, `dot-gnupg/gpg.conf` links to `~/.gnupg/gpg.conf`.
 
 ```yaml
 dotfile:
@@ -403,7 +326,7 @@ dotfile:
 
 **Full-tree layout** (`package_name_mapping: false`). The package name identifies the package only,
 and the directory tree inside the package mirrors the target directory, which is how GNU Stow
-works:
+works.
 
 - `gnupg/dot-gnupg/gpg.conf` links to `~/.gnupg/gpg.conf`
 - `vim/dot-vimrc` links to `~/.vimrc`
@@ -424,16 +347,19 @@ dotfile:
 |-----|------|---------|--------------|
 | `output.format` | string | `text` | `text`, `json`, `yaml`, `table` |
 | `output.color` | string | `auto` | `auto`, `always`, `never` |
-| `output.table_style` | string | `default` | |
+| `output.table_style` | string | `default` | `default`, `simple` |
 | `output.progress` | bool | `true` | |
 | `output.verbosity` | int | `1` | `0` to `3` |
 | `output.width` | int | `0` (auto-detect) | |
 
-`output.verbosity` is validated and reported by `dot config list`, but it does not affect runtime
-verbosity: commands take the verbosity level from the `-v` flag count alone, and `-v` does not
-increment the configured value. The same applies to `output.format`, `output.progress`, and
-`output.width`, which are superseded by the `--format`, `--quiet`, and terminal-detection paths.
-`output.table_style` is read when rendering plan tables.
+`list`, `status` and `doctor` use the configured output format and color unless you
+pass `--format` or `--color`. Table styles are `default` and `simple`. Use a positive
+width to limit the output width, or zero for terminal detection.
+
+Verbosity levels are 0 for quiet, 1 for normal, 2 for verbose and 3 for debug. Explicit
+`-v` flags select the diagnostic level for this invocation. `--quiet` suppresses routine
+messages while keeping requested data and errors. `--batch` also disables prompting
+and paging. `output.progress` is unsupported.
 
 ### operations
 
@@ -443,8 +369,14 @@ increment the configured value. The same applies to `output.format`, `output.pro
 | `operations.atomic` | bool | `true` |
 | `operations.max_parallel` | int | `0` |
 
-`operations.max_parallel` is accepted and validated but is not consumed by the execution engine; it
-does not change concurrency.
+Set `operations.dry_run` to `true` for previews by default. To apply a single operation,
+pass `--dry-run=false`. That includes editing the setting itself.
+
+```sh
+dot --dry-run=false config set operations.dry_run false
+```
+
+The `operations.atomic` and `operations.max_parallel` settings have no runtime effect.
 
 ### packages
 
@@ -454,8 +386,8 @@ does not change concurrency.
 | `packages.auto_discover` | bool | `true` | |
 | `packages.validate_names` | bool | `true` | |
 
-This section configures package handling globally. It is not a map of per-package overrides; there
-is no per-package configuration mechanism and no `.dotmeta` file.
+`packages.sort_by` supplies the default order for `list`. An explicit `--sort` wins.
+`packages.auto_discover` and `packages.validate_names` are unsupported.
 
 ### doctor
 
@@ -467,8 +399,10 @@ is no per-package configuration mechanism and no `.dotmeta` file.
 | `doctor.check_orphaned` | bool | `true` |
 | `doctor.check_permissions` | bool | `true` |
 
-Orphan scan breadth is a CLI concern only: `dot doctor --scan-mode` and `dot doctor --max-depth`.
-There is no `doctor.orphan_scan_mode` or `doctor.orphan_scan_depth` configuration key.
+Use `doctor.check_manifest`, `doctor.check_broken_links` and `doctor.check_orphaned`
+to select checks. An explicit `--scan-mode` selects the orphan scan for one invocation.
+Use `--max-depth` to limit traversal. `doctor.auto_fix` and `doctor.check_permissions`
+are unsupported.
 
 ### update
 
@@ -479,6 +413,9 @@ There is no `doctor.orphan_scan_mode` or `doctor.orphan_scan_depth` configuratio
 | `update.package_manager` | string | `auto` | `auto`, `brew`, `apt`, `yum`, `pacman`, `dnf`, `zypper`, `manual` |
 | `update.repository` | string | `yaklabco/dot` | must be `owner/repo` |
 | `update.include_prerelease` | bool | `false` | |
+
+See [Updates and Version Management](10-updates.md) for the command each package
+manager uses and when dot displays a cached notice.
 
 ### network
 
@@ -491,6 +428,8 @@ There is no `doctor.orphan_scan_mode` or `doctor.orphan_scan_depth` configuratio
 | `network.connect_timeout` | int (seconds) | `5` |
 | `network.tls_timeout` | int (seconds) | `5` |
 
+These settings apply to release checks. `network.no_proxy` is currently unsupported.
+
 ### experimental
 
 | Key | Type | Default |
@@ -498,135 +437,53 @@ There is no `doctor.orphan_scan_mode` or `doctor.orphan_scan_depth` configuratio
 | `experimental.parallel` | bool | `false` |
 | `experimental.profiling` | bool | `false` |
 
+Both fields are unsupported. Request profiling with `--cpu-profile`, `--mem-profile`
+or `--pprof` on the command line.
+
 ## Environment Variables
 
-Environment variables use the prefix `DOT_` followed by the section-qualified key with dots replaced
-by single underscores, uppercased. For example `symlinks.mode` becomes `DOT_SYMLINKS_MODE`. There is
-no double-underscore convention.
+Prefix a key with `DOT_`, uppercase it and replace periods with underscores.
+For example, `symlinks.backup_dir` becomes `DOT_SYMLINKS_BACKUP_DIR`.
+Set booleans to `true` or `false`, integers to decimal numbers and lists to comma-separated
+values. Invalid input names the variable and stops the command before any operation.
+An empty variable leaves the previous value in place.
 
-Every configuration key in the tables above is bound: `DOT_` plus the uppercased key with `.`
-replaced by `_`. `symlinks.backup_dir` becomes `DOT_SYMLINKS_BACKUP_DIR`,
-`dotfile.package_name_mapping` becomes `DOT_DOTFILE_PACKAGE_NAME_MAPPING`, and the `update` and
-`network` sections follow the same rule. An environment value overrides the configuration file even
-when it sets a boolean to `false`.
-
-Path-typed values (`directories.*`, `symlinks.backup_dir`, `logging.file`) expand `~` and `$VAR`
-references exactly as file values do.
-
-`DOT_CONFIG` is handled separately and overrides the configuration file path.
-
-Booleans accept `true`/`false` and `1`/`0`. List values are comma-separated.
-
-### Examples
-
-```bash
-# Directories
-export DOT_DIRECTORIES_PACKAGE=/path/to/dotfiles
-export DOT_DIRECTORIES_TARGET=$HOME
-
-# Conflict handling
-export DOT_SYMLINKS_OVERWRITE=false
-export DOT_SYMLINKS_BACKUP=true
-
-# Ignore patterns
-export DOT_IGNORE_PATTERNS="*.log,*.tmp"
-
-# Logging
-export DOT_LOGGING_LEVEL=DEBUG
-export DOT_LOGGING_FORMAT=json
+```sh
+env DOT_OPERATIONS_DRY_RUN=true dot manage dot-vim
+env DOT_OUTPUT_FORMAT=json dot status
+env DOT_IGNORE_PATTERNS='*.log,*.tmp' dot --dry-run manage dot-vim
 ```
 
-## Complete Configuration Example
+`DOT_CONFIG` selects the user file. `DOT_PACKAGE_DIR` selects the repository root.
+See [Package directory](#package-directory) for their precedence.
 
-`~/.config/dot/config.yaml`:
+## Configuration Examples
 
-Paths are written home-relative so the same file works on every machine; absolute paths are equally
-valid where a location really is machine-specific.
+### YAML Example
+
+This user file keeps paths portable and saves conflicting files before replacement.
 
 ```yaml
 directories:
   package: ~/dotfiles
   target: "~"
-  manifest: ~/.local/share/dot/manifest
-
-logging:
-  level: INFO
-  format: text
-  destination: stderr
-  file: ~/.local/state/dot/dot.log
-
 symlinks:
   mode: relative
-  folding: true
-  overwrite: false
   backup: true
-  backup_suffix: ".bak"
-  backup_dir: ~/.dot-backups
-
 ignore:
-  use_defaults: true
   patterns:
     - "*.log"
     - "*.tmp"
-    - "*.swp"
-    - "node_modules"
-    - "id_*"
-    - "*_ed25519"
-    - "!.gitignore"
-  per_package_ignore: true
-  max_file_size: 0
-  interactive_large_files: true
-
-dotfile:
-  translate: true
-  prefix: "dot-"
-  package_name_mapping: true
-
 output:
   format: text
   color: auto
-  table_style: default
-  progress: true
-  verbosity: 1
-  width: 0
-
 operations:
   dry_run: false
-  atomic: true
-  max_parallel: 0
-
-packages:
-  sort_by: name
-  auto_discover: true
-  validate_names: true
-
-doctor:
-  auto_fix: false
-  check_manifest: true
-  check_broken_links: true
-  check_orphaned: true
-  check_permissions: true
-
-update:
-  check_on_startup: true
-  check_frequency: 24
-  package_manager: auto
-  repository: yaklabco/dot
-  include_prerelease: false
-
-network:
-  timeout: 10
-  connect_timeout: 5
-  tls_timeout: 5
-
-experimental:
-  parallel: false
-  profiling: false
 ```
 
 ### JSON Example
 
-`~/.config/dot/config.json`, used only when `DOT_CONFIG` points at it:
+Save as `~/.config/dot/config.json`.
 
 ```json
 {
@@ -647,7 +504,7 @@ experimental:
 
 ### TOML Example
 
-`~/.config/dot/config.toml`, used only when `DOT_CONFIG` points at it:
+Save as `~/.config/dot/config.toml`.
 
 ```toml
 [directories]
@@ -663,208 +520,39 @@ use_defaults = true
 patterns = ["*.log", "*.tmp"]
 ```
 
-## Configuration Management Commands
-
-```bash
-# Create the configuration file with defaults
-dot config init
-dot config init --force            # overwrite an existing file (--yes is an alias)
-dot config init --format json      # yaml (default), json, or toml
-
-# Display configuration
-dot config list                    # aliases: show, ls
-dot config list --format json      # text (default), json, yaml
-
-# Read or write a single key
-dot config get directories.package
-dot config set directories.package ~/dotfiles
-
-# Show the resolved configuration file path
-dot config path
-
-# Migrate an older file to the current format
-dot config upgrade                 # --force / --yes skip the confirmation prompt
-```
-
-`dot config get` and `dot config set` accept only these keys:
-`directories.package`, `directories.target`, `directories.manifest`, `logging.level`,
-`logging.format`, `logging.destination`, `symlinks.mode`, `symlinks.backup_suffix`,
-`symlinks.backup_dir`, `dotfile.prefix`, `dotfile.translate`, `dotfile.package_name_mapping`,
-`output.format`, `output.color`, `packages.sort_by`. Any other key returns `unknown config key`.
-Edit the file directly for the remaining settings.
-
-`dot config list` renders the Directories, Logging, Symlinks, Ignore, Dotfile, Output, Operations,
-Packages, Doctor, and Experimental sections. The Update and Network sections are not rendered; use
-`dot config list --format yaml` to see them.
-
-There is no `dot config validate` and no `dot config unset`. Note that `dot config validate` does
-not fail: the argument is swallowed by the parent command, which prints the configuration listing
-instead, so the output resembles a successful validation. Do not rely on it. Invalid values are
-rejected on load, so running any ordinary command exercises validation.
-
-### Configuration File Location
-
-```bash
-dot config path
-```
-
-Output:
-
-```
-Configuration file: /home/user/.config/dot/config.yaml ✗ (not created)
-
-XDG directories:
-  XDG_CONFIG_HOME: /home/user/.config
-```
-
-The XDG lines are printed only for variables that are set. Note that this reports the user config
-path; it does not account for a repository config, which takes priority when present.
-
-## Configuration Scenarios
-
-### Scenario 1: Multiple Machine Setup
-
-**Laptop** (`~/.config/dot/config.yaml`):
-
-```yaml
-directories:
-  package: /home/alice/dotfiles
-  target: /home/alice
-logging:
-  level: INFO
-```
-
-**Server** (`~/.config/dot/config.yaml`):
-
-```yaml
-directories:
-  package: /opt/dotfiles
-  target: /home/admin
-logging:
-  level: WARN
-```
-
-### Scenario 2: Repository-Local Configuration
-
-A dotfiles repository can carry its own configuration at `<packageDir>/.config/dot/config.yaml`.
-It replaces the user configuration entirely rather than merging with it. See
-[Repository Configuration](repository-config.md).
-
-### Scenario 3: CI/CD Environment
-
-Non-interactive, scripted usage:
-
-```yaml
-directories:
-  package: /build/configs
-  target: /app
-logging:
-  level: WARN
-  format: json
-symlinks:
-  overwrite: true
-```
-
-Invoke with `--batch`, which implies `--quiet` and disables interactive prompts:
-
-```bash
-dot manage --batch mypackage
-```
-
-Environment variables:
-
-```bash
-export DOT_DIRECTORIES_PACKAGE=/build/configs
-export DOT_DIRECTORIES_TARGET=/app
-export DOT_SYMLINKS_OVERWRITE=true
-export DOT_LOGGING_FORMAT=json
-```
-
-## Configuration Best Practices
-
-### 1. Use Version Control
-
-Store configuration in your dotfiles repository at `.config/dot/config.yaml`, where dot will find
-it automatically. See [Repository Configuration](repository-config.md).
-
-### 2. Minimal Configuration
-
-Only set values that differ from the defaults:
-
-```yaml
-directories:
-  package: /home/alice/dotfiles
-```
-
-### 3. Prefer Home-Relative Paths
-
-Path values are expanded on load, so `~/dotfiles` and `$HOME/dotfiles` both resolve correctly and
-keep the file portable across machines and user accounts. Reach for an absolute path such as
-`/home/alice/dotfiles` only when the location genuinely is machine-specific.
-
-### 4. Document Custom Settings
-
-Add comments explaining non-obvious choices:
-
-```yaml
-symlinks:
-  # Back up rather than fail, because this host has pre-existing configs
-  backup: true
-  backup_dir: ~/.dot-backups
-```
-
-### 5. Verify After Editing
-
-Unknown keys are discarded silently, so confirm that an edit took effect:
-
-```bash
-dot config list
-
-# Then preview the effect on a real package
-dot manage --dry-run test-package
-```
-
 ## Troubleshooting Configuration
 
 ### Configuration Not Loading
 
-Check the file location:
-
-```bash
-dot config path
-dot config list
-```
-
-If a repository config exists at `<packageDir>/.config/dot/config.yaml`, it is used instead of the
-user config, and neither `dot config path` nor `dot config list` reflects that. Inspect the
-repository file directly.
+Use `dot config path` to check the active files and `dot config get directories.package
+--show-origin` to verify the selected repository. Pass `--dir` explicitly to inspect
+a different repository.
 
 ### Configuration Errors
 
-Invalid values are rejected when the file is loaded, so any command surfaces them. Common errors:
-
-- Invalid YAML, JSON, or TOML syntax
-- Values outside the permitted set, for example `logging.level: TRACE`
-- `output.verbosity` outside `0` to `3`
-- `update.repository` not in `owner/repo` form
-- Negative `operations.max_parallel` or `output.width`
-
-Unknown keys are not an error. A misspelled or wrongly nested key is discarded without a message and
-the default remains in effect.
+Fix syntax errors and invalid values in the file or environment variable named by the
+diagnostic. Negative sizes, widths and concurrency limits are invalid.
+The CLI rejects unknown keys passed to `config get` or `config set`. A misspelled key
+in a file can appear in `config list --file-only` while the resolved view shows a default.
 
 ### Unexpected Values
 
-There is no source-attribution output. To narrow down where a value comes from, compare
-`dot config list` with the file contents at `dot config path`, then unset any `DOT_*` variables and
-re-run. Remember that a repository config at `<packageDir>/.config/dot/config.yaml` replaces the
-user config entirely, and that several keys are inert (`symlinks.mode`, `symlinks.folding`,
-`operations.max_parallel`, `output.verbosity`, `ignore.overrides`).
+Compare the same key in all three views.
+
+```sh
+dot config get output.format --show-origin
+dot config get output.format --file-only --scope user
+dot config get output.format --file-only --scope repo
+```
+
+Check [repository configuration](repository-config.md) for an example of splitting
+portable and machine-specific settings.
 
 ## Next Steps
 
-- [Command Reference](05-commands.md): Learn all commands with configuration options
-- [Common Workflows](06-workflows.md): See configuration in real-world scenarios
-- [Advanced Features](07-advanced.md): Deep dive into ignore patterns and policies
+- [Command Reference](05-commands.md)
+- [Common Workflows](06-workflows.md)
+- [Advanced Features](07-advanced.md)
 
 ## Navigation
 

@@ -12,6 +12,9 @@ import (
 
 // TestMain sets up test environment to prevent writing to source tree.
 func TestMain(m *testing.M) {
+	if os.Getenv("DOT_TEST_PROCESS") == "1" {
+		os.Exit(m.Run())
+	}
 	// Save original environment
 	oldXDGData := os.Getenv("XDG_DATA_HOME")
 	oldXDGConfig := os.Getenv("XDG_CONFIG_HOME")
@@ -88,7 +91,8 @@ func TestSetupProfiling(t *testing.T) {
 	t.Run("returns no-op cleanup when no profiling flags set", func(t *testing.T) {
 		flags := &CLIFlags{} // All profiling flags empty
 
-		cleanup := setupProfilingWithFlags(flags)
+		cleanup, err := setupProfilingWithFlags(flags)
+		require.NoError(t, err)
 		require.NotNil(t, cleanup)
 		cleanup() // Should not panic
 	})
@@ -98,9 +102,8 @@ func TestSetupProfiling(t *testing.T) {
 			cpuProfile: "/invalid/path/that/does/not/exist/cpu.prof",
 		}
 
-		cleanup := setupProfilingWithFlags(flags)
-		require.NotNil(t, cleanup)
-		cleanup() // Should not panic
+		_, err := setupProfilingWithFlags(flags)
+		require.ErrorContains(t, err, "--cpu-profile")
 	})
 
 	t.Run("handles invalid memory profile path gracefully", func(t *testing.T) {
@@ -108,9 +111,8 @@ func TestSetupProfiling(t *testing.T) {
 			memProfile: "/invalid/path/that/does/not/exist/mem.prof",
 		}
 
-		cleanup := setupProfilingWithFlags(flags)
-		require.NotNil(t, cleanup)
-		cleanup() // Should not panic even with invalid path
+		_, err := setupProfilingWithFlags(flags)
+		require.ErrorContains(t, err, "--mem-profile")
 	})
 
 	t.Run("creates CPU profile file", func(t *testing.T) {
@@ -121,7 +123,8 @@ func TestSetupProfiling(t *testing.T) {
 			cpuProfile: cpuFile,
 		}
 
-		cleanup := setupProfilingWithFlags(flags)
+		cleanup, err := setupProfilingWithFlags(flags)
+		require.NoError(t, err)
 		require.NotNil(t, cleanup)
 
 		// CPU profiling should be active
@@ -130,7 +133,7 @@ func TestSetupProfiling(t *testing.T) {
 		cleanup() // Stop profiling and write file
 
 		// Verify file was created
-		_, err := os.Stat(cpuFile)
+		_, err = os.Stat(cpuFile)
 		assert.NoError(t, err, "CPU profile file should exist")
 	})
 
@@ -142,13 +145,14 @@ func TestSetupProfiling(t *testing.T) {
 			memProfile: memFile,
 		}
 
-		cleanup := setupProfilingWithFlags(flags)
+		cleanup, err := setupProfilingWithFlags(flags)
+		require.NoError(t, err)
 		require.NotNil(t, cleanup)
 
 		cleanup() // Write memory profile
 
 		// Verify file was created
-		_, err := os.Stat(memFile)
+		_, err = os.Stat(memFile)
 		assert.NoError(t, err, "memory profile file should exist")
 	})
 
@@ -160,9 +164,9 @@ func TestSetupProfiling(t *testing.T) {
 
 		// Note: With port 0, we can't easily verify the server started,
 		// but we use a fixed high port to test the shutdown path
-		flags.pprofAddr = "localhost:56789"
 
-		cleanup := setupProfilingWithFlags(flags)
+		cleanup, err := setupProfilingWithFlags(flags)
+		require.NoError(t, err)
 		require.NotNil(t, cleanup)
 
 		// Give the server time to start
@@ -177,13 +181,7 @@ func TestSetupProfiling(t *testing.T) {
 			pprofAddr: "invalid-address-that-cannot-bind:99999",
 		}
 
-		cleanup := setupProfilingWithFlags(flags)
-		require.NotNil(t, cleanup)
-
-		// Give time for error to occur
-		time.Sleep(50 * time.Millisecond)
-
-		// Cleanup should not panic even if server failed to start
-		cleanup()
+		_, err := setupProfilingWithFlags(flags)
+		require.ErrorContains(t, err, "--pprof")
 	})
 }

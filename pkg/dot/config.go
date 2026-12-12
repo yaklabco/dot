@@ -10,6 +10,12 @@ import (
 
 // Config holds configuration for the dot Client.
 type Config struct {
+	// Settings holds the resolved CLI settings, if supplied by the caller.
+	Settings *ExtendedConfig
+	// Quiet suppresses routine messages. Batch disables interactive prompts.
+	Quiet bool
+	Batch bool
+
 	// PackageDir is the source directory containing packages.
 	// Must be an absolute path.
 	PackageDir string
@@ -21,8 +27,7 @@ type Config struct {
 	// LinkMode specifies whether to create relative or absolute symlinks.
 	LinkMode LinkMode
 
-	// Folding enables directory-level linking when all contents
-	// belong to a single package.
+	// Deprecated: Folding is retained for compatibility and has no effect.
 	Folding bool
 
 	// DryRun enables preview mode without applying changes.
@@ -66,6 +71,9 @@ type Config struct {
 	// Supports glob patterns and negation with ! prefix.
 	IgnorePatterns []string
 
+	// CommandLineIgnoreCount labels trailing --ignore entries in scan reports.
+	CommandLineIgnoreCount int
+
 	// UseDefaultIgnorePatterns controls whether default patterns are applied.
 	// Default: true (.git, .DS_Store, etc.)
 	UseDefaultIgnorePatterns bool
@@ -88,6 +96,9 @@ type Config struct {
 	// Stdout is the output writer for interactive prompts.
 	// Defaults to os.Stdout if nil.
 	Stdout io.Writer
+
+	// Stderr receives scanner prompts. Defaults to os.Stderr if nil.
+	Stderr io.Writer
 
 	// Infrastructure dependencies (required)
 	FS      FS
@@ -226,7 +237,7 @@ func (b *ConfigBuilder) WithLinkMode(mode LinkMode) *ConfigBuilder {
 	return b
 }
 
-// WithFolding sets whether directory folding is enabled.
+// Deprecated: WithFolding stores the legacy preference without changing link plans.
 func (b *ConfigBuilder) WithFolding(v bool) *ConfigBuilder {
 	b.config.Folding = v
 	b.foldingSet = true

@@ -13,6 +13,8 @@ import (
 
 // ManagePipelineOpts contains options for the Manage pipeline
 type ManagePipelineOpts struct {
+	PackagePolicies    map[string]planner.ResolutionPolicy
+	Prefix             string
 	FS                 domain.FS
 	IgnoreSet          *ignore.IgnoreSet
 	ScanConfig         scanner.ScanConfig
@@ -24,6 +26,8 @@ type ManagePipelineOpts struct {
 
 // ManageInput contains the input for manage operations
 type ManageInput struct {
+	Placements map[string]map[string]string
+	OwnedLinks map[string]string // verified existing symlinks eligible for replacement
 	PackageDir domain.PackagePath
 	TargetDir  domain.TargetPath
 	Packages   []string
@@ -60,9 +64,13 @@ func (p *ManagePipeline) Execute(ctx context.Context, input ManageInput) domain.
 		return domain.Err[domain.Plan](scanResult.UnwrapErr())
 	}
 	packages := scanResult.Unwrap()
+	for i := range packages {
+		packages[i].Placements = input.Placements[packages[i].Name]
+	}
 
 	// Stage 2: Compute desired state
 	planInput := PlanInput{
+		Prefix:             p.opts.Prefix,
 		Packages:           packages,
 		TargetDir:          input.TargetDir,
 		PackageNameMapping: p.opts.PackageNameMapping,
@@ -87,13 +95,22 @@ func (p *ManagePipeline) Execute(ctx context.Context, input ManageInput) domain.
 
 	// Stage 3: Resolve conflicts and generate operations
 	resolveInput := ResolveInput{
-		Desired:   desired,
-		TargetDir: input.TargetDir,
-		FS:        p.opts.FS,
-		Policies:  p.opts.Policies,
-		BackupDir: p.opts.BackupDir,
+		OwnedLinks: input.OwnedLinks,
+		Desired:    desired,
+		TargetDir:  input.TargetDir,
+		FS:         p.opts.FS,
+		Policies:   p.opts.Policies,
+		BackupDir:  p.opts.BackupDir,
 	}
 
+	if len(p.opts.PackagePolicies) > 0 {
+		resolveInput.Policies.TargetFiles = make(map[string]planner.ResolutionPolicy)
+		for path, link := range desired.Links {
+			if policy, ok := p.opts.PackagePolicies[link.Package]; ok {
+				resolveInput.Policies.TargetFiles[path] = policy
+			}
+		}
+	}
 	resolveResult := ResolveStage()(ctx, resolveInput)
 	if resolveResult.IsErr() {
 		return domain.Err[domain.Plan](resolveResult.UnwrapErr())
@@ -145,6 +162,11 @@ func (p *ManagePipeline) Execute(ctx context.Context, input ManageInput) domain.
 		PackageOperations:   packageOps,
 		PackageSkippedLinks: buildPackageSkippedLinks(packages, resolved.Skipped),
 	}
+	for _, pkg := range packages {
+		if pkg.Placements == nil {
+			plan.Metadata.Decisions = append(plan.Metadata.Decisions, pkg.Decisions...)
+		}
+	}
 
 	return domain.Ok(plan)
 }
@@ -163,7 +185,7 @@ func buildPackageSkippedLinks(packages []domain.Package, skipped []domain.Operat
 			continue
 		}
 		for _, pkg := range packages {
-			if isUnderPath(linkOp.Source.String(), pkg.Path.String()) {
+			if linkOp.Source.String() == pkg.Path.String() || isUnderPath(linkOp.Source.String(), pkg.Path.String()) {
 				result[pkg.Name] = append(result[pkg.Name], linkOp.Target.String())
 				break
 			}
@@ -197,7 +219,7 @@ func buildPackageOperationMapping(packages []domain.Package, operations []domain
 		pkgPath := pkg.Path.String()
 		for _, op := range operations {
 			if linkOp, ok := op.(domain.LinkCreate); ok {
-				if isUnderPath(linkOp.Source.String(), pkgPath) {
+				if linkOp.Source.String() == pkgPath || isUnderPath(linkOp.Source.String(), pkgPath) {
 					targetToPackage[linkOp.Target.String()] = pkg.Name
 				}
 			}
@@ -230,7 +252,7 @@ func operationBelongsToPackage(op domain.Operation, pkgName string, pkgPath stri
 	switch o := op.(type) {
 	case domain.LinkCreate:
 		// LinkCreate source is the file in the package
-		return isUnderPath(o.Source.String(), pkgPath)
+		return o.Source.String() == pkgPath || isUnderPath(o.Source.String(), pkgPath)
 	case domain.FileMove:
 		// FileMove destination is the file in the package
 		return isUnderPath(o.Dest.String(), pkgPath)
@@ -276,4 +298,14 @@ func isUnderPath(path, basePath string) bool {
 	}
 
 	return true
+}
+
+// WithBootstrap scopes conflict policies and filename translation to one
+// installation without changing subsequent commands on the same client.
+func (p ManagePipeline) WithBootstrap(policies map[string]planner.ResolutionPolicy, prefix string) *ManagePipeline {
+	p.opts.PackagePolicies = policies
+	if prefix != "" {
+		p.opts.Prefix = prefix
+	}
+	return &p
 }

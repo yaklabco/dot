@@ -116,7 +116,7 @@ type mockLinkHealthChecker struct {
 	results map[string]LinkHealthResult
 }
 
-func (m *mockLinkHealthChecker) CheckLink(ctx context.Context, pkgName, linkPath, packageDir string) LinkHealthResult {
+func (m *mockLinkHealthChecker) CheckLink(ctx context.Context, pkgName, linkPath, packageDir, memberPath string) LinkHealthResult {
 	if result, ok := m.results[linkPath]; ok {
 		return result
 	}

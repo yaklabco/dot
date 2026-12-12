@@ -53,138 +53,72 @@ func (s *YAMLStrategy) Unmarshal(data []byte) (*ExtendedConfig, error) {
 	return &cfg, nil
 }
 
-// marshalWithComments creates YAML with helpful comments.
+// Attach comments to the encoded schema so new settings, quoted strings and
+// list items follow the same rules as ordinary YAML output.
 func (s *YAMLStrategy) marshalWithComments(cfg *ExtendedConfig) ([]byte, error) {
-	var buf bytes.Buffer
-
-	buf.WriteString("# Dot Configuration File\n")
-	buf.WriteString("# Documentation: https://github.com/yaklabco/dot/docs/configuration.md\n\n")
-
-	buf.WriteString("# Core Directories\n")
-	buf.WriteString("directories:\n")
-	buf.WriteString("  # Package directory containing packages\n")
-	buf.WriteString(fmt.Sprintf("  package: %s\n", cfg.Directories.Package))
-	buf.WriteString("  # Target directory for symlinks\n")
-	buf.WriteString(fmt.Sprintf("  target: %s\n", cfg.Directories.Target))
-	buf.WriteString("  # Manifest directory for tracking\n")
-	buf.WriteString(fmt.Sprintf("  manifest: %s\n\n", cfg.Directories.Manifest))
-
-	buf.WriteString("# Logging Configuration\n")
-	buf.WriteString("logging:\n")
-	buf.WriteString("  # Log level: DEBUG, INFO, WARN, ERROR\n")
-	buf.WriteString(fmt.Sprintf("  level: %s\n", cfg.Logging.Level))
-	buf.WriteString("  # Log format: text, json\n")
-	buf.WriteString(fmt.Sprintf("  format: %s\n", cfg.Logging.Format))
-	buf.WriteString("  # Log destination: stderr, stdout, file\n")
-	buf.WriteString(fmt.Sprintf("  destination: %s\n", cfg.Logging.Destination))
-	buf.WriteString("  # Log file path (only used if destination is file)\n")
-	buf.WriteString(fmt.Sprintf("  file: %s\n\n", cfg.Logging.File))
-
-	buf.WriteString("# Symlink Behavior\n")
-	buf.WriteString("symlinks:\n")
-	buf.WriteString("  # Link mode: relative, absolute\n")
-	buf.WriteString(fmt.Sprintf("  mode: %s\n", cfg.Symlinks.Mode))
-	buf.WriteString("  # Enable directory folding optimization\n")
-	buf.WriteString(fmt.Sprintf("  folding: %t\n", cfg.Symlinks.Folding))
-	buf.WriteString("  # Overwrite existing files when conflicts occur\n")
-	buf.WriteString(fmt.Sprintf("  overwrite: %t\n", cfg.Symlinks.Overwrite))
-	buf.WriteString("  # Create backup of overwritten files\n")
-	buf.WriteString(fmt.Sprintf("  backup: %t\n", cfg.Symlinks.Backup))
-	buf.WriteString("  # Backup suffix when backups enabled\n")
-	buf.WriteString(fmt.Sprintf("  backup_suffix: %s\n", cfg.Symlinks.BackupSuffix))
-	buf.WriteString("  # Directory for backup files\n")
-	if cfg.Symlinks.BackupDir == "" {
-		buf.WriteString("  backup_dir:\n\n")
-	} else {
-		buf.WriteString(fmt.Sprintf("  backup_dir: %s\n\n", cfg.Symlinks.BackupDir))
+	var node yaml.Node
+	if err := node.Encode(cfg); err != nil {
+		return nil, err
 	}
-
-	buf.WriteString("# Ignore Patterns\n")
-	buf.WriteString("ignore:\n")
-	buf.WriteString("  # Use default ignore patterns\n")
-	buf.WriteString(fmt.Sprintf("  use_defaults: %t\n", cfg.Ignore.UseDefaults))
-	buf.WriteString("  # Additional patterns to ignore (glob format)\n")
-	s.writeYAMLList(&buf, "patterns", cfg.Ignore.Patterns, 2)
-	buf.WriteString("  # Patterns to override (force include even if ignored)\n")
-	s.writeYAMLList(&buf, "overrides", cfg.Ignore.Overrides, 2)
-	buf.WriteString("\n")
-
-	buf.WriteString("# Dotfile Translation\n")
-	buf.WriteString("dotfile:\n")
-	buf.WriteString("  # Enable dot- to . translation\n")
-	buf.WriteString(fmt.Sprintf("  translate: %t\n", cfg.Dotfile.Translate))
-	buf.WriteString("  # Prefix for dotfile translation\n")
-	buf.WriteString(fmt.Sprintf("  prefix: %s\n\n", cfg.Dotfile.Prefix))
-
-	buf.WriteString("# Output Configuration\n")
-	buf.WriteString("output:\n")
-	buf.WriteString("  # Default output format: text, json, yaml, table\n")
-	buf.WriteString(fmt.Sprintf("  format: %s\n", cfg.Output.Format))
-	buf.WriteString("  # Enable colored output: auto, always, never\n")
-	buf.WriteString(fmt.Sprintf("  color: %s\n", cfg.Output.Color))
-	buf.WriteString("  # Show progress indicators\n")
-	buf.WriteString(fmt.Sprintf("  progress: %t\n", cfg.Output.Progress))
-	buf.WriteString("  # Verbosity level: 0 (quiet), 1 (normal), 2 (verbose), 3 (debug)\n")
-	buf.WriteString(fmt.Sprintf("  verbosity: %d\n", cfg.Output.Verbosity))
-	buf.WriteString("  # Terminal width for text wrapping (0 = auto-detect)\n")
-	buf.WriteString(fmt.Sprintf("  width: %d\n\n", cfg.Output.Width))
-
-	buf.WriteString("# Operation Defaults\n")
-	buf.WriteString("operations:\n")
-	buf.WriteString("  # Enable dry-run mode by default\n")
-	buf.WriteString(fmt.Sprintf("  dry_run: %t\n", cfg.Operations.DryRun))
-	buf.WriteString("  # Enable atomic operations with rollback\n")
-	buf.WriteString(fmt.Sprintf("  atomic: %t\n", cfg.Operations.Atomic))
-	buf.WriteString("  # Maximum number of parallel operations (0 = auto)\n")
-	buf.WriteString(fmt.Sprintf("  max_parallel: %d\n\n", cfg.Operations.MaxParallel))
-
-	buf.WriteString("# Package Management\n")
-	buf.WriteString("packages:\n")
-	buf.WriteString("  # Default sort order: name, links, date\n")
-	buf.WriteString(fmt.Sprintf("  sort_by: %s\n", cfg.Packages.SortBy))
-	buf.WriteString("  # Automatically scan for new packages\n")
-	buf.WriteString(fmt.Sprintf("  auto_discover: %t\n", cfg.Packages.AutoDiscover))
-	buf.WriteString("  # Package naming convention validation\n")
-	buf.WriteString(fmt.Sprintf("  validate_names: %t\n\n", cfg.Packages.ValidateNames))
-
-	buf.WriteString("# Doctor Configuration\n")
-	buf.WriteString("doctor:\n")
-	buf.WriteString("  # Auto-fix issues when possible\n")
-	buf.WriteString(fmt.Sprintf("  auto_fix: %t\n", cfg.Doctor.AutoFix))
-	buf.WriteString("  # Check manifest integrity\n")
-	buf.WriteString(fmt.Sprintf("  check_manifest: %t\n", cfg.Doctor.CheckManifest))
-	buf.WriteString("  # Check for broken symlinks\n")
-	buf.WriteString(fmt.Sprintf("  check_broken_links: %t\n", cfg.Doctor.CheckBrokenLinks))
-	buf.WriteString("  # Check for orphaned links\n")
-	buf.WriteString(fmt.Sprintf("  check_orphaned: %t\n", cfg.Doctor.CheckOrphaned))
-	buf.WriteString("  # Check file permissions\n")
-	buf.WriteString(fmt.Sprintf("  check_permissions: %t\n\n", cfg.Doctor.CheckPermissions))
-
-	buf.WriteString("# Experimental Features\n")
-	buf.WriteString("experimental:\n")
-	buf.WriteString("  # Enable parallel operations\n")
-	buf.WriteString(fmt.Sprintf("  parallel: %t\n", cfg.Experimental.Parallel))
-	buf.WriteString("  # Enable performance profiling\n")
-	buf.WriteString(fmt.Sprintf("  profiling: %t\n", cfg.Experimental.Profiling))
-
-	return buf.Bytes(), nil
+	for i := 0; i < len(node.Content); i += 2 {
+		section, values := node.Content[i], node.Content[i+1]
+		section.HeadComment = sectionComments[section.Value]
+		for j := 0; j < len(values.Content); j += 2 {
+			key := values.Content[j]
+			path := section.Value + "." + key.Value
+			key.HeadComment = fieldComments[path]
+			if note := SettingNote(path); note != "" {
+				key.LineComment = note
+			}
+		}
+	}
+	var buf bytes.Buffer
+	buf.WriteString("# Dot Configuration File\n")
+	buf.WriteString("# https://github.com/yaklabco/dot/blob/main/docs/user/04-configuration.md\n\n")
+	encoder := yaml.NewEncoder(&buf)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&node); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), encoder.Close()
 }
 
-// writeYAMLList writes a YAML list with proper indentation.
-func (s *YAMLStrategy) writeYAMLList(buf *bytes.Buffer, key string, items []string, indent int) {
-	spaces := make([]byte, indent)
-	for i := range spaces {
-		spaces[i] = ' '
-	}
-	prefix := string(spaces)
+var sectionComments = map[string]string{
+	"directories":  "Core Directories",
+	"logging":      "Logging Configuration",
+	"symlinks":     "Symlink Behavior",
+	"ignore":       "Ignore Patterns",
+	"dotfile":      "Dotfile Translation",
+	"output":       "Output Configuration",
+	"operations":   "Operation Defaults",
+	"packages":     "Package Management",
+	"doctor":       "Doctor Configuration",
+	"update":       "Release Checks",
+	"network":      "Network Settings",
+	"experimental": "Experimental Features",
+}
 
-	if len(items) == 0 {
-		buf.WriteString(fmt.Sprintf("%s%s: []\n", prefix, key))
-		return
-	}
-
-	buf.WriteString(fmt.Sprintf("%s%s:\n", prefix, key))
-	for _, item := range items {
-		buf.WriteString(fmt.Sprintf("%s  - %s\n", prefix, item))
-	}
+var fieldComments = map[string]string{
+	"directories.package":          "Package directory containing packages",
+	"directories.target":           "Directory for symlinks",
+	"directories.manifest":         "Directory for the installation manifest",
+	"logging.level":                "Log level: DEBUG, INFO, WARN, ERROR",
+	"logging.format":               "Use json for one diagnostic object per line on stderr",
+	"symlinks.mode":                "Link mode: relative, absolute",
+	"symlinks.folding":             "Directory folding is deprecated and unsupported. This setting has no effect.",
+	"symlinks.overwrite":           "Replace conflicting files",
+	"symlinks.backup":              "Move conflicting files into the backup directory",
+	"symlinks.backup_dir":          "Defaults to .dot-backup under the target directory",
+	"ignore.patterns":              "Use !pattern to include a previously ignored path",
+	"ignore.max_file_size":         "Size limit in bytes, or 0 for no limit",
+	"dotfile.translate":            "Translate the configured prefix into a leading dot",
+	"dotfile.package_name_mapping": "Use false for packages that mirror the full target tree",
+	"output.format":                "Default output format for list, status and doctor",
+	"output.color":                 "Use auto, always or never",
+	"output.verbosity":             "Verbosity level: 0 (quiet), 1 (normal), 2 (verbose), 3 (debug)",
+	"output.width":                 "Use 0 for automatic terminal width",
+	"operations.dry_run":           "Preview changes by default. Override with --dry-run=false",
+	"packages.sort_by":             "Sort by name, links or date",
+	"update.check_frequency":       "Hours between background checks. Use 0 for every invocation or -1 to disable",
+	"update.package_manager":       "Automatic detection only shows instructions",
 }

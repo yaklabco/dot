@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/yaklabco/dot/internal/adapters"
 	"github.com/yaklabco/dot/internal/bootstrap"
+	"github.com/yaklabco/dot/internal/manifest"
 )
 
 func TestBootstrapService_GenerateBootstrap(t *testing.T) {
@@ -194,7 +195,7 @@ func TestBootstrapService_GenerateBootstrap(t *testing.T) {
 			logger := adapters.NewNoopLogger()
 
 			// Create service
-			svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target")
+			svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target", manifest.NewFSManifestStore(fs))
 
 			// Execute
 			result, err := svc.GenerateBootstrap(ctx, tt.opts)
@@ -252,7 +253,7 @@ func TestBootstrapService_WriteBootstrap(t *testing.T) {
 	require.NoError(t, fs.MkdirAll(ctx, "/tmp/packages", 0755))
 	require.NoError(t, fs.MkdirAll(ctx, "/tmp/packages/vim", 0755))
 
-	svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target")
+	svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target", manifest.NewFSManifestStore(fs))
 
 	// Generate config
 	result, err := svc.GenerateBootstrap(ctx, GenerateBootstrapOptions{})
@@ -286,7 +287,7 @@ func TestBootstrapService_WriteBootstrap_FileExists(t *testing.T) {
 	require.NoError(t, fs.MkdirAll(ctx, "/tmp/packages", 0755))
 	require.NoError(t, fs.MkdirAll(ctx, "/tmp/packages/vim", 0755))
 
-	svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target")
+	svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target", manifest.NewFSManifestStore(fs))
 
 	// Generate config
 	result, err := svc.GenerateBootstrap(ctx, GenerateBootstrapOptions{})
@@ -316,7 +317,7 @@ func TestBootstrapService_WriteBootstrap_WithForce(t *testing.T) {
 	require.NoError(t, fs.MkdirAll(ctx, "/tmp/packages", 0755))
 	require.NoError(t, fs.MkdirAll(ctx, "/tmp/packages/vim", 0755))
 
-	svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target")
+	svc := newBootstrapService(fs, logger, "/tmp/packages", "/tmp/target", manifest.NewFSManifestStore(fs))
 
 	// Generate config
 	result, err := svc.GenerateBootstrap(ctx, GenerateBootstrapOptions{})
@@ -354,7 +355,7 @@ func TestBootstrapService_Integration(t *testing.T) {
 	logger := adapters.NewNoopLogger()
 
 	// Create service
-	svc := newBootstrapService(fs, logger, packageDir, targetDir)
+	svc := newBootstrapService(fs, logger, packageDir, targetDir, manifest.NewFSManifestStore(fs))
 
 	// Generate bootstrap
 	ctx := context.Background()

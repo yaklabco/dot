@@ -17,7 +17,7 @@ func newDoctorIgnoreCommand() *cobra.Command {
 		Long: `Add an entry to the doctor ignore list without interactive triage.
 
 Ignored links and patterns are excluded from orphan detection in future
-doctor runs. Pass a target-relative symlink path, or --pattern with a glob
+doctor runs. Pass a relative or absolute symlink path inside the target, or --pattern with a glob
 matching target-relative paths.
 
 Examples:
@@ -44,14 +44,14 @@ Examples:
 				if err := client.DoctorIgnorePattern(cmd.Context(), pattern); err != nil {
 					return formatError(err)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Added ignore pattern: %s\n", pattern)
+				printIgnoreAction(cmd, client, "Added ignore pattern", "ignore pattern", pattern)
 				return nil
 			}
 
 			if err := client.DoctorIgnoreLink(cmd.Context(), args[0], reason); err != nil {
 				return formatError(err)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Ignored link: %s\n", args[0])
+			printIgnoreAction(cmd, client, "Ignored link", "ignore link", args[0])
 			return nil
 		},
 	}
@@ -83,20 +83,29 @@ func newDoctorUnignoreCommand() *cobra.Command {
 				if err := client.DoctorUnignorePattern(cmd.Context(), pattern); err != nil {
 					return formatError(err)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Removed ignore pattern: %s\n", pattern)
+				printIgnoreAction(cmd, client, "Removed ignore pattern", "unignore pattern", pattern)
 				return nil
 			}
 
 			if err := client.DoctorUnignoreLink(cmd.Context(), args[0]); err != nil {
 				return formatError(err)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Unignored link: %s\n", args[0])
+			printIgnoreAction(cmd, client, "Unignored link", "unignore link", args[0])
 			return nil
 		},
 	}
 
 	cmd.Flags().String("pattern", "", "Glob pattern to remove (mutually exclusive with PATH)")
 	return cmd
+}
+
+func printIgnoreAction(cmd *cobra.Command, client *dot.Client, action, proposed, value string) {
+	cfg := client.Config()
+	if cfg.DryRun {
+		fmt.Fprintf(cmd.OutOrStdout(), "[DRY RUN] Would %s: %s\n", proposed, value)
+	} else if !cfg.Batch && !cfg.Quiet {
+		fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", action, value)
+	}
 }
 
 // newDoctorIgnoresCommand creates the `doctor ignores` subcommand.

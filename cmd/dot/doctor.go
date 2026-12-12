@@ -16,7 +16,8 @@ import (
 	"github.com/yaklabco/dot/internal/bootstrap"
 	"github.com/yaklabco/dot/internal/cli/pretty"
 	"github.com/yaklabco/dot/internal/cli/render"
-	"github.com/yaklabco/dot/internal/cli/renderer"
+	"github.com/yaklabco/dot/internal/cli/terminal"
+
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -56,6 +57,9 @@ func parseDoctorFlags(cmd *cobra.Command) doctorFlags {
 
 // buildScanConfig creates scan configuration from flags.
 func buildScanConfig(scanMode string, maxDepth int) (dot.ScanConfig, error) {
+	if maxDepth < 0 {
+		return dot.ScanConfig{}, fmt.Errorf("--max-depth must be zero or positive, got %d", maxDepth)
+	}
 	switch scanMode {
 	case "off":
 		return dot.ScanConfig{
@@ -69,7 +73,7 @@ func buildScanConfig(scanMode string, maxDepth int) (dot.ScanConfig, error) {
 	case "deep":
 		return dot.DeepScanConfig(maxDepth), nil
 	default:
-		return dot.ScanConfig{}, fmt.Errorf("invalid scan-mode: %s (must be off, scoped, or deep)", scanMode)
+		return dot.ScanConfig{}, fmt.Errorf("invalid --scan-mode: %s (must be off, scoped, or deep)", scanMode)
 	}
 }
 
@@ -81,18 +85,12 @@ func parseDoctorMode(mode string) (dot.DiagnosticMode, error) {
 	case "deep":
 		return dot.DiagnosticDeep, nil
 	default:
-		return dot.DiagnosticFast, fmt.Errorf("invalid mode: %s (must be fast or deep)", mode)
+		return dot.DiagnosticFast, fmt.Errorf("invalid --mode: %s (must be fast or deep)", mode)
 	}
 }
 
 // renderDoctorOutput renders the report.
-func renderDoctorOutput(cmd *cobra.Command, report dot.DiagnosticReport, flags doctorFlags, extCfg *dot.ExtendedConfig) error {
-	colorize := shouldColorize(flags.color)
-	tableStyle := ""
-	if extCfg != nil {
-		tableStyle = extCfg.Output.TableStyle
-	}
-
+func renderDoctorOutput(cmd *cobra.Command, report dot.DiagnosticReport, flags doctorFlags, cfg dot.Config, scan dot.ScanConfig) error {
 	switch flags.format {
 	case "json":
 		enc := json.NewEncoder(cmd.OutOrStdout())
@@ -100,24 +98,76 @@ func renderDoctorOutput(cmd *cobra.Command, report dot.DiagnosticReport, flags d
 		return enc.Encode(report)
 	case "yaml":
 		return yaml.NewEncoder(cmd.OutOrStdout()).Encode(report)
-	case "text", "table":
-		// For verbose text output, render more details
-		// Since we don't have access to internal CheckResults here,
-		// we'll enhance the succinct rendering when verbose is enabled
-		var buf bytes.Buffer
-		if flags.detailed {
-			renderVerboseDiagnostics(&buf, report, colorize)
-		} else {
-			renderSuccinctDiagnostics(&buf, report, colorize, tableStyle)
+	}
+	if cfg.Quiet && report.OverallHealth == dot.HealthOK {
+		return nil
+	}
+	var buf bytes.Buffer
+	colorize := shouldColorize(flags.color)
+	if flags.detailed {
+		renderVerboseDiagnostics(&buf, report, colorize)
+	} else {
+		renderSuccinctDiagnostics(&buf, report, colorize, "")
+	}
+	printDoctorScope(&buf, flags, scan, cfg, report)
+	if cfg.Batch || cfg.Quiet {
+		_, err := io.Copy(cmd.OutOrStdout(), &buf)
+		return err
+	}
+	width := 0
+	if cfg.Settings != nil {
+		width = cfg.Settings.Output.Width
+	}
+	return pretty.NewPager(pretty.PagerConfig{Output: cmd.OutOrStdout(), Width: width}).PageLines(strings.Split(buf.String(), "\n"))
+}
+
+func printDoctorScope(w io.Writer, flags doctorFlags, scan dot.ScanConfig, cfg dot.Config, report dot.DiagnosticReport) {
+	checkedLinks := cfg.Settings == nil || cfg.Settings.Doctor.CheckBrokenLinks
+	noTrackedLinks := checkedLinks && report.Statistics.ManagedLinks == 0
+	printDoctorCoverage(w, flags, scan, cfg, noTrackedLinks)
+	if checkedLinks && report.Statistics.TotalLinks == 0 && len(report.Issues) == 0 && !cfg.Quiet && !cfg.Batch {
+		printEmptyQuery(w, cfg)
+	}
+}
+
+func printDoctorCoverage(w io.Writer, flags doctorFlags, scan dot.ScanConfig, cfg dot.Config, noTrackedLinks bool) {
+	if cfg.Settings != nil {
+		if !cfg.Settings.Doctor.CheckManifest {
+			fmt.Fprintln(w, "Skipped manifest consistency checks.")
 		}
-		pager := pretty.NewPager(pretty.PagerConfig{PageSize: 0, Output: cmd.OutOrStdout()})
-		return pager.PageLines(strings.Split(buf.String(), "\n"))
+		if !cfg.Settings.Doctor.CheckBrokenLinks {
+			fmt.Fprintln(w, "Skipped managed link checks.")
+		}
+	}
+	if flags.detailed {
+		fmt.Fprintf(w, "Checks: %s", flags.mode)
+		if flags.mode == "fast" {
+			fmt.Fprint(w, " (platform compatibility skipped)")
+		}
+		fmt.Fprintln(w)
+	}
+	if flags.detailed || scan.Mode != dot.ScanDeep {
+		fmt.Fprintf(w, "Orphan scan: %s (%s)\n", scan.Mode, orphanCoverage(scan, noTrackedLinks))
+	}
+	if flags.detailed && scan.Mode != dot.ScanDeep {
+		fmt.Fprintln(w, "--max-depth applies only to deep orphan scans.")
+	}
+	if flags.detailed && scan.Mode != dot.ScanOff && !(scan.Mode == dot.ScanScoped && noTrackedLinks) {
+		fmt.Fprintf(w, "Skipped directories: %s\n", strings.Join(scan.SkipPatterns, ", "))
+	}
+}
+
+func orphanCoverage(scan dot.ScanConfig, noTrackedLinks bool) string {
+	switch scan.Mode {
+	case dot.ScanScoped:
+		if noTrackedLinks {
+			return "skipped, no tracked links. Use --scan-mode deep to search the target"
+		}
+		return fmt.Sprintf("target root and parents of tracked links, depth %d", scan.MaxDepth)
+	case dot.ScanDeep:
+		return fmt.Sprintf("target tree, depth %d", scan.MaxDepth)
 	default:
-		r, err := renderer.NewRenderer(flags.format, colorize, tableStyle)
-		if err != nil {
-			return fmt.Errorf("invalid format: %w", err)
-		}
-		return r.RenderDiagnostics(cmd.OutOrStdout(), report)
+		return "unmanaged links skipped"
 	}
 }
 
@@ -142,6 +192,19 @@ func newDoctorCommand() *cobra.Command {
 		}
 
 		flags := parseDoctorFlags(cmd)
+		output, err := resolveQueryOutput(cmd, cfg)
+		if err != nil {
+			return err
+		}
+		flags.format, flags.color = output.format, output.color
+		if cfg.Settings != nil && !cfg.Settings.Doctor.CheckOrphaned && !changed(cmd, "scan-mode") {
+			flags.scanMode = "off"
+		}
+		if flags.triage {
+			input, closeInput := terminal.InterruptibleInput(cmd.Context(), cmd.InOrStdin())
+			defer closeInput()
+			cfg.Stdin, cfg.Stdout = input, cmd.OutOrStdout()
+		}
 		client, err := dot.NewClient(cfg)
 		if err != nil {
 			return formatError(err)
@@ -152,13 +215,15 @@ func newDoctorCommand() *cobra.Command {
 			return err
 		}
 
-		if flags.triage {
-			return runTriage(cmd, client, scanCfg, flags.autoIgnore)
-		}
-
 		doctorMode, err := parseDoctorMode(flags.mode)
 		if err != nil {
 			return err
+		}
+		if err := flags.validateTriage(cfg, scanCfg); err != nil {
+			return err
+		}
+		if flags.triage {
+			return runTriage(cmd, client, scanCfg, flags.autoIgnore, doctorMode)
 		}
 
 		report, err := client.DoctorWithMode(cmd.Context(), doctorMode, scanCfg)
@@ -166,15 +231,14 @@ func newDoctorCommand() *cobra.Command {
 			return formatError(err)
 		}
 
-		configPath := getConfigFilePath()
-		extCfg, _ := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath)
-
-		if err := renderDoctorOutput(cmd, report, flags, extCfg); err != nil {
+		if err := renderDoctorOutput(cmd, report, flags, cfg, scanCfg); err != nil {
 			return err
 		}
 
 		// Advisory only: never affects the exit code or the report.
-		printMachineProfileDrift(cmd, cfg, client)
+		if !cfg.Quiet {
+			printMachineProfileDrift(cmd, cfg, client)
+		}
 
 		// Store health status for exit code determination (no error for warnings/errors)
 		storeDoctorStatus(cmd, report)
@@ -182,6 +246,25 @@ func newDoctorCommand() *cobra.Command {
 	}
 
 	return cmd
+}
+
+func (f doctorFlags) validateTriage(cfg dot.Config, scan dot.ScanConfig) error {
+	if !f.triage {
+		if f.autoIgnore {
+			return fmt.Errorf("--auto-ignore requires --triage")
+		}
+		return nil
+	}
+	if f.format != "text" {
+		return fmt.Errorf("--triage requires --format text")
+	}
+	if scan.Mode == dot.ScanOff {
+		return fmt.Errorf("--triage requires --scan-mode scoped or deep")
+	}
+	if cfg.Batch && !(cfg.DryRun && f.autoIgnore) {
+		return fmt.Errorf("--batch cannot prompt for triage. Use --dry-run --triage --auto-ignore to preview category rules")
+	}
+	return nil
 }
 
 // printMachineProfileDrift writes the advisory drift note, if any, to stderr.
@@ -267,6 +350,10 @@ func renderVerboseDiagnostics(w io.Writer, report dot.DiagnosticReport, colorize
 		fmt.Fprintf(w, "\n")
 	}
 
+	if report.Statistics.IgnoredLinks > 0 {
+		fmt.Fprintf(w, "  Ignored links: %d\n", report.Statistics.IgnoredLinks)
+	}
+
 	// Issues grouped by severity
 	errors := filterIssuesBySeverity(report.Issues, dot.SeverityError)
 	warnings := filterIssuesBySeverity(report.Issues, dot.SeverityWarning)
@@ -337,6 +424,10 @@ func renderSuccinctDiagnostics(w io.Writer, report dot.DiagnosticReport, coloriz
 		healthIcon,
 		healthColor(healthText),
 	)
+
+	if report.Statistics.IgnoredLinks > 0 {
+		fmt.Fprintf(w, "  Ignored links: %d\n", report.Statistics.IgnoredLinks)
+	}
 
 	// Statistics summary if available
 	if report.Statistics.TotalLinks > 0 {
@@ -410,7 +501,7 @@ func renderIssueList(w io.Writer, issues []dot.Issue, c *render.Colorizer) {
 		)
 		if issue.Message != "" {
 			fmt.Fprintf(w, " %s %s",
-				c.Dim("—"),
+				c.Dim("·"),
 				c.Dim(issue.Message),
 			)
 		}
@@ -424,73 +515,36 @@ func renderIssueList(w io.Writer, issues []dot.Issue, c *render.Colorizer) {
 	}
 }
 
-// runTriage executes interactive triage mode.
-func runTriage(cmd *cobra.Command, client *dot.Client, scanCfg dot.ScanConfig, autoIgnore bool) error {
-	triageOpts := dot.TriageOptions{
+// runTriage preserves doctor exit codes for outstanding findings.
+func runTriage(cmd *cobra.Command, client *dot.Client, scanCfg dot.ScanConfig, autoIgnore bool, mode dot.DiagnosticMode) error {
+	result, err := client.Triage(cmd.Context(), scanCfg, dot.TriageOptions{
 		AutoIgnoreHighConfidence: autoIgnore,
-	}
-
-	result, err := client.Triage(cmd.Context(), scanCfg, triageOpts)
+		DryRun:                   client.Config().DryRun,
+		Mode:                     mode,
+	})
 	if err != nil {
 		return formatError(err)
 	}
-
-	// Display results
 	renderTriageResults(cmd.OutOrStdout(), result)
-
+	storeDoctorStatus(cmd, dot.DiagnosticReport{OverallHealth: result.Health})
 	return nil
 }
 
-// renderTriageResults displays the triage operation results.
 func renderTriageResults(w io.Writer, result dot.TriageResult) {
-	colorize := shouldUseColor()
-	c := render.NewColorizer(colorize)
-
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, c.Success("Triage Complete"))
-	fmt.Fprintln(w)
-
-	if len(result.Ignored) > 0 {
-		fmt.Fprintf(w, "%s %d links ignored:\n", c.Info("•"), len(result.Ignored))
-		for _, link := range result.Ignored {
-			fmt.Fprintf(w, "  %s\n", c.Dim(link))
-		}
-		fmt.Fprintln(w)
+	switch {
+	case result.Found == 0:
+		fmt.Fprintln(w, "No orphaned links found to triage")
+		return
+	case result.Cancelled:
+		fmt.Fprintf(w, "\nTriage cancelled. Discarded %d pending changes.\n", result.Pending)
+	case result.Preview:
+		fmt.Fprintf(w, "\n[DRY RUN] %d proposed changes. No changes made.\n", result.Pending)
+	case result.Committed:
+		fmt.Fprintf(w, "\nChanges saved. %d adopted, %d ignored, %d patterns added.\n", len(result.Adopted), result.Suppressed, len(result.Patterns))
+	default:
+		fmt.Fprintln(w, "\nNo changes made.")
 	}
-
-	if len(result.Patterns) > 0 {
-		fmt.Fprintf(w, "%s %d patterns added:\n", c.Info("•"), len(result.Patterns))
-		for _, pattern := range result.Patterns {
-			fmt.Fprintf(w, "  %s\n", c.Dim(pattern))
-		}
-		fmt.Fprintln(w)
-	}
-
-	if len(result.Adopted) > 0 {
-		fmt.Fprintf(w, "%s %d links marked for adoption:\n", c.Info("•"), len(result.Adopted))
-		for link, pkg := range result.Adopted {
-			fmt.Fprintf(w, "  %s %s %s\n", c.Dim(link), c.Dim("→"), c.Bold(pkg))
-		}
-		fmt.Fprintln(w)
-	}
-
-	if len(result.Skipped) > 0 {
-		fmt.Fprintf(w, "%s %d links skipped\n", c.Dim("•"), len(result.Skipped))
-		fmt.Fprintln(w)
-	}
-
-	if len(result.Errors) > 0 {
-		fmt.Fprintf(w, "%s %d errors:\n", c.Error("✗"), len(result.Errors))
-		for link, err := range result.Errors {
-			fmt.Fprintf(w, "  %s %s %s\n", c.Bold(link), c.Dim("—"), c.Error(err.Error()))
-		}
-		fmt.Fprintln(w)
-	}
-
-	totalProcessed := len(result.Ignored) + len(result.Adopted) + len(result.Skipped)
-	if totalProcessed == 0 && len(result.Patterns) == 0 && len(result.Errors) == 0 {
-		fmt.Fprintln(w, c.Dim("No orphaned links found to triage"))
-	}
+	fmt.Fprintf(w, "%d skipped, %d outstanding orphaned links.\n", len(result.Skipped), result.Remaining)
 }
 
 // NewDoctorCommand creates the doctor command.
@@ -500,6 +554,7 @@ func NewDoctorCommand(cfg *dot.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "doctor",
+		Args:  cobra.NoArgs,
 		Short: "Perform health checks on the installation",
 		Long: `Run comprehensive health checks on the dot installation.
 
@@ -507,13 +562,13 @@ Checks for:
   - Broken symlinks in managed packages (links pointing to non-existent targets)
   - Orphaned symlinks not in manifest (unmanaged links in target directory)
   - Broken unmanaged symlinks (orphaned links with non-existent targets)
-  - Permission issues
+  - Missing, inaccessible or redirected managed links
   - Manifest inconsistencies
 
 Orphan Detection:
-  By default, doctor uses scoped scanning to find unmanaged symlinks in
-  directories containing managed links. This efficiently detects leftover
-  symlinks from previously managed packages.
+  With tracked links, the default scoped scan checks the target root and
+  the directories leading to managed links, up to three levels deep.
+  With no tracked links, use --scan-mode=deep to search for unmanaged links.
 
   Use --scan-mode=off to disable orphan detection for faster checks.
   Use --scan-mode=deep for thorough scanning of entire target directory.
@@ -522,7 +577,10 @@ Triage Mode:
   Use --triage to interactively process orphaned symlinks. Triage mode groups
   orphaned links by category and allows you to ignore, adopt, or handle them
   individually. This is useful for cleaning up after uninstalling packages or
-  managing symlinks created by other tools.
+  managing symlinks created by other tools. Triage requires text output.
+  Lost input cancels all pending changes. --auto-ignore proposes category
+  rules and still requires approval to save. Use --dry-run to preview them.
+  After cancellation, preview or a skip, remaining issues set the exit code.
 
 Machine Profiles:
   If the repository has a .dotbootstrap.yaml with a machines section and
@@ -557,12 +615,12 @@ Exit codes:
 		},
 	}
 
-	cmd.Flags().StringVarP(&format, "format", "f", "text", "Output format (text, json, yaml, table)")
+	cmd.Flags().StringVarP(&format, "format", "f", "text", "Output format (text, json, yaml, table is an alias for text)")
 	cmd.Flags().StringVar(&color, "color", "auto", "Colorize output (auto, always, never)")
 	cmd.Flags().String("scan-mode", "scoped", "Orphan detection mode (off, scoped, deep)")
 	cmd.Flags().Int("max-depth", 10, "Maximum recursion depth for deep scan")
 	cmd.Flags().Bool("triage", false, "Interactive triage mode for orphaned symlinks")
-	cmd.Flags().Bool("auto-ignore", false, "Automatically ignore high-confidence categories in triage mode")
+	cmd.Flags().Bool("auto-ignore", false, "Propose high-confidence category rules in triage mode")
 	cmd.Flags().String("mode", "fast", "Diagnostic mode (fast, deep)")
 	cmd.Flags().Bool("detailed", false, "Show detailed diagnostic output")
 

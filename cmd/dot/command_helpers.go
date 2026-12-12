@@ -7,6 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/yaklabco/dot/internal/scanner"
 
 	"github.com/spf13/cobra"
 
@@ -47,6 +51,9 @@ func withRemediation(err error) error {
 // printCommandError writes a failed command's error to stderr, adding
 // remediation guidance where the error type carries some.
 func printCommandError(cmd *cobra.Command, err error) {
+	if GetCLIFlags().process {
+		return // run reports the returned error once, after cleanup.
+	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", withRemediation(err))
 }
 
@@ -55,13 +62,11 @@ func printCommandError(cmd *cobra.Command, err error) {
 func executePackageCommand(cmd *cobra.Command, args []string, fn packageCommandFunc, actionVerb string) error {
 	cfg, err := buildConfigWithCmd(cmd)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 		return err
 	}
 
 	client, err := dot.NewClient(cfg)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
 		return err
 	}
 
@@ -75,6 +80,9 @@ func executePackageCommand(cmd *cobra.Command, args []string, fn packageCommandF
 	if err := fn(client, ctx, packages); err != nil {
 		var noChanges dot.ErrNoChanges
 		if errors.As(err, &noChanges) {
+			if cfg.Quiet || cfg.Batch {
+				return nil
+			}
 			formatNoChangesMessage(cmd.OutOrStdout(), len(packages), shouldUseColor())
 			return nil
 		}
@@ -82,7 +90,7 @@ func executePackageCommand(cmd *cobra.Command, args []string, fn packageCommandF
 		return err
 	}
 
-	if !cfg.DryRun {
+	if !cfg.DryRun && !cfg.Quiet && !cfg.Batch {
 		formatSuccessMessage(cmd.OutOrStdout(), actionVerb, len(packages), shouldUseColor())
 	}
 
@@ -140,6 +148,10 @@ func getInstalledPackages() []string {
 		return nil
 	}
 
+	return installedPackages(cfg)
+}
+
+func installedPackages(cfg dot.Config) []string {
 	client, err := dot.NewClient(cfg)
 	if err != nil {
 		return nil
@@ -161,34 +173,26 @@ func getInstalledPackages() []string {
 
 // isHiddenOrIgnored checks if a directory name should be ignored for completion.
 func isHiddenOrIgnored(name string) bool {
-	if len(name) == 0 {
-		return true
-	}
-	// Ignore hidden directories (starting with .)
-	if name[0] == '.' {
-		return true
-	}
-	// Ignore common non-package directories
-	ignoredDirs := map[string]struct{}{
-		"node_modules": {},
-		"vendor":       {},
-		".git":         {},
-		".svn":         {},
-	}
-	_, ignored := ignoredDirs[name]
-	return ignored
+	return !scanner.IsPackageDirectory(name)
 }
 
 // packageCompletion returns a completion function for package names.
 // If installed is true, completes with installed packages, otherwise available packages.
 func packageCompletion(installed bool) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		cfg, err := buildConfigWithCmd(cmd)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
 		var packages []string
 		if installed {
-			packages = getInstalledPackages()
+			packages = installedPackages(cfg)
 		} else {
-			packages = getAvailablePackages()
+			packages = getAvailablePackagesWithFlags(&CLIFlags{packageDir: cfg.PackageDir})
 		}
+		packages = slices.DeleteFunc(packages, func(name string) bool {
+			return slices.Contains(args, name) || !strings.HasPrefix(name, toComplete)
+		})
 		return packages, cobra.ShellCompDirectiveNoFileComp
 	}
 }
@@ -257,7 +261,6 @@ func checkPackagesForSecrets(ctx context.Context, client *dot.Client, packages [
 		// Get all files in package (recursively)
 		files, err := getPackageFiles(pkgDir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to scan package %s: %v\n", pkgName, err)
 			continue
 		}
 

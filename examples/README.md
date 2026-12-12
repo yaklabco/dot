@@ -15,8 +15,9 @@ See: [basic/simple-package/](basic/simple-package/)
 
 ```bash
 cd examples/basic/simple-package
-dot --dry-run manage vim   # preview
-dot manage vim             # apply
+# Follow the temporary-home walkthrough in README.md.
+# Preview only
+dot --dir . --dry-run manage dot-vim
 ```
 
 ## Contributing Examples

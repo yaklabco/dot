@@ -2,7 +2,10 @@ package updater
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -61,15 +64,62 @@ func TestStartupChecker_Check_AlwaysCheck(t *testing.T) {
 	tmpDir := t.TempDir()
 	var buf bytes.Buffer
 	sc := NewStartupChecker("1.0.0", cfg, tmpDir, &buf)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"tag_name":"v1.2.3","html_url":"https://example.invalid/release"}]`))
+	}))
+	defer server.Close()
+	sc.checker.httpClient = fixtureClient(t, server)
 
 	result, err := sc.Check()
 	require.NoError(t, err)
-	// With frequency=0, check should be attempted
-	// The outcome depends on network availability and GitHub API
-	assert.NotNil(t, result, "Should return a result")
-	// Just verify that the check was attempted (state file should be updated)
-	state, _ := sc.stateManager.Load()
-	assert.NotNil(t, state, "State should be created even if check fails")
+	require.True(t, result.UpdateAvailable)
+	raw, err := os.ReadFile(filepath.Join(tmpDir, "update-check.json"))
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "v1.2.3")
+}
+
+func TestStartupChecker_UsesCacheBeforeDelayedRefresh(t *testing.T) {
+	cfg := config.DefaultExtended()
+	cfg.Update.CheckFrequency = 0
+	var out bytes.Buffer
+	sc := NewStartupChecker("1.0.0", cfg, t.TempDir(), &out)
+	require.NoError(t, sc.stateManager.Save(&CheckState{
+		Repository: cfg.Update.Repository, LatestVersion: "v2.0.0",
+	}))
+
+	started, resume := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		select {
+		case <-resume:
+		case <-t.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(`[{"tag_name":"v3.0.0","html_url":"https://example.invalid/release"}]`))
+	}))
+	t.Cleanup(server.Close)
+	sc.checker.httpClient = fixtureClient(t, server)
+	returned := make(chan struct{})
+	go func() {
+		sc.NotifyAndRefresh()
+		close(returned)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background refresh did not reach the local release fixture")
+	}
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup blocked on the network")
+	}
+	require.Contains(t, out.String(), "v2.0.0")
+	close(resume)
+	require.Eventually(t, func() bool {
+		state, err := sc.stateManager.Load()
+		return err == nil && state.LatestVersion == "v3.0.0"
+	}, 2*time.Second, 10*time.Millisecond)
 }
 
 func TestStartupChecker_Check_NotDueYet(t *testing.T) {
@@ -99,7 +149,9 @@ func TestStartupChecker_Check_NetworkError(t *testing.T) {
 	tmpDir := t.TempDir()
 	var buf bytes.Buffer
 	sc := NewStartupChecker("1.0.0", cfg, tmpDir, &buf)
-	sc.checker.httpClient.Timeout = 100 * time.Millisecond
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	sc.checker.httpClient = fixtureClient(t, server)
 
 	// Set last check to old time so check is due
 	state := &CheckState{

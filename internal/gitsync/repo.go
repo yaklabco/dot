@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -201,6 +203,9 @@ func isUnbornHeadErr(err error) bool {
 // It returns ErrRebaseConflict when the rebase stops with conflicting paths;
 // callers are expected to stop and let the user resolve them by hand.
 func (r *Repo) Pull(ctx context.Context) (PullResult, error) {
+	if err := r.CheckReady(ctx); err != nil {
+		return PullResult{}, err
+	}
 	// An empty oldHead means the branch was unborn: every commit the pull
 	// brings in is new to this working tree.
 	oldHead, err := r.Head(ctx)
@@ -208,17 +213,19 @@ func (r *Repo) Pull(ctx context.Context) (PullResult, error) {
 		return PullResult{}, err
 	}
 
-	out, err := r.runner.Run(ctx, r.dir, "pull", "--rebase", "--autostash")
-	if err != nil {
-		if paths := r.conflictedPaths(ctx); len(paths) > 0 {
-			return PullResult{}, ErrRebaseConflict{
-				Dir:    r.dir,
-				Paths:  paths,
-				Output: out.Combined(),
-				Err:    err,
-			}
+	out, pullErr := r.runner.Run(ctx, r.dir, "pull", "--rebase", "--autostash")
+	// A successful pull can still leave unmerged entries when Git restores
+	// the autostash. Never let an implicit add resolve those conflicts.
+	if err := r.CheckReady(ctx); err != nil {
+		var conflict ErrRebaseConflict
+		if errors.As(err, &conflict) {
+			conflict.Err, conflict.Output = pullErr, out.Combined()
+			return PullResult{}, conflict
 		}
 		return PullResult{}, err
+	}
+	if pullErr != nil {
+		return PullResult{}, pullErr
 	}
 
 	newHead, headErr := r.Head(ctx)
@@ -236,7 +243,7 @@ func (r *Repo) Pull(ctx context.Context) (PullResult, error) {
 
 // Status returns the working-tree entries reported by git status --porcelain.
 func (r *Repo) Status(ctx context.Context) ([]StatusEntry, error) {
-	out, err := r.runner.Run(ctx, r.dir, "status", "--porcelain")
+	out, err := r.runner.Run(ctx, r.dir, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
 		return nil, err
 	}
@@ -246,34 +253,74 @@ func (r *Repo) Status(ctx context.Context) ([]StatusEntry, error) {
 // CommitAll stages every change in the working tree and commits it.
 // Commit hooks run normally; dot never bypasses them.
 func (r *Repo) CommitAll(ctx context.Context, message string) error {
+	if err := r.CheckReady(ctx); err != nil {
+		return err
+	}
 	if _, err := r.runner.Run(ctx, r.dir, "add", "--all"); err != nil {
+		return err
+	}
+	return r.CommitStaged(ctx, message)
+}
+
+// CommitStaged commits the current index without staging working-tree edits.
+func (r *Repo) CommitStaged(ctx context.Context, message string) error {
+	if err := r.CheckReady(ctx); err != nil {
 		return err
 	}
 	_, err := r.runner.Run(ctx, r.dir, "commit", "-m", message)
 	return err
 }
 
+// Divergence returns local-only and upstream-only commits, independently of
+// staged or unstaged changes. This also detects a previously rejected push.
+func (r *Repo) Divergence(ctx context.Context) (ahead, behind int, err error) {
+	out, err := r.runner.Run(ctx, r.dir, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+	if err != nil {
+		return 0, 0, fmt.Errorf("compare with upstream: %w", err)
+	}
+	if _, err := fmt.Sscan(out.Stdout, &ahead, &behind); err != nil {
+		return 0, 0, fmt.Errorf("read Git divergence: %w", err)
+	}
+	return ahead, behind, nil
+}
+
 // Push publishes the current branch to its configured remote.
 func (r *Repo) Push(ctx context.Context) error {
+	if err := r.CheckReady(ctx); err != nil {
+		return err
+	}
 	_, err := r.runner.Run(ctx, r.dir, "push")
 	return err
 }
 
-// conflictedPaths returns the unmerged paths in the working tree, if any.
-func (r *Repo) conflictedPaths(ctx context.Context) []string {
-	out, err := r.runner.Run(ctx, r.dir, "diff", "--name-only", "--diff-filter=U")
+// CheckReady rejects both unmerged entries and a rebase awaiting continuation,
+// including in a linked worktree where .git is a file.
+func (r *Repo) CheckReady(ctx context.Context) error {
+	gitDir, err := r.runner.Run(ctx, r.dir, "rev-parse", "--absolute-git-dir")
 	if err != nil {
-		return nil
+		return err
 	}
-
-	paths := make([]string, 0)
-	for _, line := range strings.Split(out.Stdout, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			paths = append(paths, line)
+	rebasing := false
+	for _, name := range []string{"rebase-merge", "rebase-apply"} {
+		_, statErr := os.Stat(filepath.Join(gitDir.Stdout, name))
+		if statErr == nil {
+			rebasing = true
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 	}
-	return paths
+	out, err := r.runner.Run(ctx, r.dir, "diff", "--name-only", "-z", "--diff-filter=U")
+	if err != nil {
+		return err
+	}
+	if rebasing || out.Stdout != "" {
+		var paths []string
+		if out.Stdout != "" {
+			paths = strings.Split(strings.TrimSuffix(out.Stdout, "\x00"), "\x00")
+		}
+		return ErrRebaseConflict{Dir: r.dir, Paths: paths, Rebasing: rebasing}
+	}
+	return nil
 }
 
 // commitsBetween lists the commits reachable from newHead but not oldHead.

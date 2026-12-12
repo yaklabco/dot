@@ -46,7 +46,7 @@ func TestAdopt_Directory_FlatStructure(t *testing.T) {
 	assert.True(t, fs.Exists(ctx, packageDir+"/dot-ssh/known_hosts"), "known_hosts should be at package root")
 
 	// Dotfiles inside should get dot- prefix
-	assert.True(t, fs.Exists(ctx, packageDir+"/dot-ssh/dot-hidden"), ".hidden should become dot-hidden")
+	assert.True(t, fs.Exists(ctx, packageDir+"/dot-ssh/.hidden"), "hidden names must remain visible verbatim")
 
 	// OLD STRUCTURE SHOULD NOT EXIST
 	assert.False(t, fs.Exists(ctx, packageDir+"/dot-ssh/dot-ssh"), "Should NOT have nested dot-ssh/dot-ssh/")
@@ -88,15 +88,15 @@ func TestAdopt_Directory_WithNestedDotfiles(t *testing.T) {
 	require.NoError(t, err)
 
 	// Adopt .config directory
-	err = client.Adopt(ctx, []string{".config"}, "dot-config")
+	err = client.Adopt(ctx, []string{".config"}, "config-files")
 	require.NoError(t, err)
 
 	// Flat structure at package root
-	assert.True(t, fs.Exists(ctx, packageDir+"/dot-config/settings.json"), "Regular file at root")
+	assert.True(t, fs.Exists(ctx, packageDir+"/config-files/settings.json"), "Regular file at root")
 
-	// Nested dotfile/directory gets dot- prefix
-	assert.True(t, fs.Exists(ctx, packageDir+"/dot-config/dot-cache"), ".cache → dot-cache")
-	assert.True(t, fs.Exists(ctx, packageDir+"/dot-config/dot-cache/data"), "Files inside nested dir")
+	// Directory contents must keep their original names.
+	assert.True(t, fs.Exists(ctx, packageDir+"/config-files/.cache"), "hidden directory names must survive adoption")
+	assert.True(t, fs.Exists(ctx, packageDir+"/config-files/.cache/data"), "Files inside nested dir")
 }
 
 // TestAdopt_File_KeepsCurrentBehavior tests that single file adoption is unchanged

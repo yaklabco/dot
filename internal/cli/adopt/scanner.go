@@ -27,8 +27,6 @@ type scannerModel struct {
 	client     *dot.Client
 	targetDir  string
 	currentDir string
-	dirCount   int
-	totalDirs  int
 }
 
 // scanCompleteMsg is sent when discovery completes.
@@ -39,9 +37,7 @@ type scanCompleteMsg struct {
 
 // scanProgressMsg is sent when scanning progresses to a new directory.
 type scanProgressMsg struct {
-	dir   string
-	index int
-	total int
+	dir string
 }
 
 // newScannerModel creates a new scanner model.
@@ -58,8 +54,6 @@ func newScannerModel(ctx context.Context, fs domain.FS, opts DiscoveryOptions, c
 		opts:      opts,
 		client:    client,
 		targetDir: targetDir,
-		totalDirs: len(opts.ScanDirs),
-		dirCount:  0,
 	}
 }
 
@@ -81,8 +75,6 @@ func (m scannerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case scanProgressMsg:
 		m.currentDir = msg.dir
-		m.dirCount = msg.index
-		m.totalDirs = msg.total
 		return m, nil
 
 	case scanCompleteMsg:
@@ -111,10 +103,7 @@ func (m scannerModel) View() string {
 	msg := fmt.Sprintf("\n %s Scanning for dotfiles...", m.spinner.View())
 
 	if m.currentDir != "" {
-		msg += fmt.Sprintf("\n   %s (%d/%d)",
-			dimStyle.Render(m.currentDir),
-			m.dirCount,
-			m.totalDirs)
+		msg += "\n   " + dimStyle.Render(m.currentDir)
 	}
 
 	return msg + "\n\n"
@@ -122,49 +111,12 @@ func (m scannerModel) View() string {
 
 // discoverDotfiles runs the discovery in the background.
 func (m scannerModel) discoverDotfiles() tea.Msg {
-	candidates, err := discoverDotfilesWithProgress(m.ctx, m.fs, m.opts, m.client, m.targetDir)
+	candidates, err := DiscoverDotfiles(m.ctx, m.fs, m.opts, m.client, m.targetDir)
 	return scanCompleteMsg{
 		candidates: candidates,
 		err:        err,
 	}
 }
-
-// discoverDotfilesWithProgress wraps DiscoverDotfiles and sends progress updates.
-func discoverDotfilesWithProgress(
-	ctx context.Context,
-	fs domain.FS,
-	opts DiscoveryOptions,
-	client *dot.Client,
-	targetDir string,
-) ([]DotfileCandidate, error) {
-	var allCandidates []DotfileCandidate
-
-	for i, scanDir := range opts.ScanDirs {
-		// Send progress update
-		if progressChan != nil {
-			select {
-			case progressChan <- scanProgressMsg{dir: scanDir, index: i + 1, total: len(opts.ScanDirs)}:
-			default:
-			}
-		}
-
-		// Scan this directory
-		optsForDir := opts
-		optsForDir.ScanDirs = []string{scanDir}
-
-		candidates, err := DiscoverDotfiles(ctx, fs, optsForDir, client, targetDir)
-		if err != nil {
-			return nil, err
-		}
-
-		allCandidates = append(allCandidates, candidates...)
-	}
-
-	return allCandidates, nil
-}
-
-// progressCallback is a function that reports scanning progress.
-type progressCallback func(dir string, index, total int)
 
 // ScanWithProgress runs the discovery with a progress spinner.
 func ScanWithProgress(
@@ -176,19 +128,10 @@ func ScanWithProgress(
 ) ([]DotfileCandidate, error) {
 	m := newScannerModel(ctx, fs, opts, client, targetDir)
 
-	p := tea.NewProgram(m)
-
-	// Store program reference for sending progress updates
-	progressChan = make(chan scanProgressMsg, 10)
-
-	go func() {
-		for msg := range progressChan {
-			p.Send(msg)
-		}
-	}()
-
+	var p *tea.Program
+	m.opts.progress = func(dir string) { p.Send(scanProgressMsg{dir: dir}) }
+	p = tea.NewProgram(m, tea.WithContext(ctx))
 	finalModel, err := p.Run()
-	close(progressChan)
 
 	if err != nil {
 		return nil, fmt.Errorf("failed to run scanner: %w", err)
@@ -201,6 +144,3 @@ func ScanWithProgress(
 
 	return final.candidates, nil
 }
-
-// progressChan is used to send progress updates to the scanner.
-var progressChan chan scanProgressMsg

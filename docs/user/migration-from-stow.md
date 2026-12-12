@@ -85,16 +85,15 @@ dot status vim
 ```bash
 cd ~/dotfiles
 
-# Unstow all packages
-for pkg in */; do
-    stow -D "$pkg"
+# List the packages you still want to migrate, one argument per name.
+packages=("editor tools" git)
+for pkg in "${packages[@]}"
+do
+    test -d "$pkg" || exit 1
 done
-
-# Install with dot
-dot manage $(ls -d */ | tr -d '/')
-
-# Verify
-dot status
+stow -D -- "${packages[@]}" || exit 1
+dot --dir . manage -- "${packages[@]}" || stow -- "${packages[@]}"
+dot --dir . status
 ```
 
 ### Step 5: Remove GNU Stow (Optional)
@@ -237,4 +236,3 @@ dot manage new-packages
 ## Navigation
 
 **[↑ Back to Main README](../../README.md)** | [User Guide Index](index.md) | [Documentation Index](../README.md)
-

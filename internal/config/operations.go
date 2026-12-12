@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -39,32 +40,22 @@ func UpgradeConfig(configPath string, force bool) (string, error) {
 		return "", fmt.Errorf("failed to create backup: %w", err)
 	}
 
-	// Get new defaults
-	newConfig := DefaultExtended()
-
-	// Merge configs (preserve user values, add new defaults)
-	merged := mergeConfigsForUpgrade(oldConfig, newConfig)
+	// The file reader has already applied defaults. A second merge would
+	// replace intentionally empty values and zeros with defaults.
+	merged := oldConfig
 
 	// Migrate deprecated fields
 	migrateDeprecatedFields(merged)
 
 	// Validate merged config
 	if err := merged.Validate(); err != nil {
-		// Validation failed - restore original
-		if restoreErr := os.Rename(backupPath, configPath); restoreErr != nil {
-			return "", fmt.Errorf("validation failed and could not restore original: %v (restore error: %v)", err, restoreErr)
-		}
-		return "", fmt.Errorf("upgraded config failed validation, original restored: %w", err)
+		return "", fmt.Errorf("upgraded config failed validation: %w", err)
 	}
 
 	// Write upgraded config with header
 	header := generateUpgradeHeader(backupPath, merged)
 	if err := WriteConfigWithHeader(configPath, merged, header); err != nil {
-		// Write failed - restore original
-		if restoreErr := os.Rename(backupPath, configPath); restoreErr != nil {
-			return "", fmt.Errorf("failed to write config and could not restore original: %v (restore error: %v)", err, restoreErr)
-		}
-		return "", fmt.Errorf("failed to write upgraded config, original restored: %w", err)
+		return "", fmt.Errorf("failed to write upgraded config: %w", err)
 	}
 
 	// Cleanup old backups (keep last 5)
@@ -305,18 +296,25 @@ func createBackup(configPath, backupDir string) (string, error) {
 		return "", fmt.Errorf("cannot read config file: %w", err)
 	}
 
-	// Generate timestamp-based filename
-	timestamp := time.Now().Format("20060102-150405")
-	backupFilename := fmt.Sprintf("%s-config.bak", timestamp)
-	backupPath := filepath.Join(backupDir, backupFilename)
-
-	// Write backup
-	if err := os.WriteFile(backupPath, data, 0600); err != nil {
+	timestamp := time.Now().UTC().Format("20060102-150405.000000000")
+	f, err := os.CreateTemp(backupDir, timestamp+"-*-config.bak")
+	if err != nil {
+		return "", fmt.Errorf("create backup: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(f.Name())
 		return "", fmt.Errorf("cannot write backup file: %w", err)
 	}
-
-	return backupPath, nil
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", fmt.Errorf("close backup: %w", err)
+	}
+	return f.Name(), nil
 }
+
+// Recognize both legacy timestamps and newer, uniquely suffixed snapshots.
+var backupName = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}(\.[0-9]{9}-[0-9]+)?-config\.bak$`)
 
 // cleanupOldBackups keeps only the most recent 'keep' backups, deleting older ones.
 func cleanupOldBackups(backupDir string, keep int) error {
@@ -339,8 +337,8 @@ func cleanupOldBackups(backupDir string, keep int) error {
 		}
 
 		name := entry.Name()
-		// Match pattern: YYYYMMDD-HHMMSS-config.bak
-		if !strings.HasSuffix(name, "-config.bak") {
+		// Match pattern: timestamp and unique suffix
+		if !backupName.MatchString(name) {
 			continue
 		}
 
@@ -363,6 +361,9 @@ func cleanupOldBackups(backupDir string, keep int) error {
 
 	// Sort by modification time (newest first)
 	sort.Slice(backups, func(i, j int) bool {
+		if backups[i].time.Equal(backups[j].time) {
+			return backups[i].name > backups[j].name
+		}
 		return backups[i].time.After(backups[j].time)
 	})
 

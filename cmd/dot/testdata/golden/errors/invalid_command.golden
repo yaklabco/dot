@@ -1,1 +1,3 @@
 Error: unknown command "invalid-command" for "dot"
+Usage: dot [flags]
+Try dot --help

@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 
 	"github.com/yaklabco/dot/internal/cli/terminal"
@@ -180,7 +181,36 @@ func (w *TableWriter) RenderString() string {
 	tbl.Data(data)
 
 	// Render and return
-	return tbl.Render()
+	result := tbl.Render()
+	width := w.config.MaxWidth
+	if width <= 0 {
+		width = GetTerminalWidth()
+	}
+	if w.config.AutoWrap && lipgloss.Width(result) > width && len(w.rows) > 0 {
+		return StackedRows(w.headers, w.rows, width)
+	}
+	return result
+}
+
+// StackedRows keeps complete values visible when a column layout would wrap
+// borders. Hardwrap preserves ANSI sequences and whole Unicode graphemes.
+func StackedRows(headers []string, rows [][]string, width int) string {
+	var buf strings.Builder
+	for n, row := range rows {
+		if n > 0 {
+			buf.WriteString("\n\n")
+		}
+		for i, value := range row {
+			if i > 0 {
+				buf.WriteByte('\n')
+			}
+			if i < len(headers) {
+				value = headers[i] + ": " + value
+			}
+			buf.WriteString(ansi.Hardwrap(value, max(1, width), true))
+		}
+	}
+	return buf.String()
 }
 
 // ShouldUseColor determines if color output should be enabled.

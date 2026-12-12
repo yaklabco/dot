@@ -300,11 +300,10 @@ mkdir -p ~/.config/dot
 cat > ~/.config/dot/config.yaml << 'EOF'
 directories:
   package: ~/dotfiles
-  target: ~
+  target: "~"
 
 symlinks:
   mode: relative
-  folding: true
 
 output:
   verbosity: 1

@@ -10,8 +10,12 @@ import (
 
 // CheckState stores information about the last update check.
 type CheckState struct {
-	LastCheck time.Time `json:"last_check"`
-	LastSkip  time.Time `json:"last_skip"`
+	LastCheck     time.Time `json:"last_check"`
+	LastSkip      time.Time `json:"last_skip"`
+	Repository    string    `json:"repository,omitempty"`
+	Prerelease    bool      `json:"prerelease,omitempty"`
+	LatestVersion string    `json:"latest_version,omitempty"`
+	ReleaseURL    string    `json:"release_url,omitempty"`
 }
 
 // StateManager manages the update check state file.

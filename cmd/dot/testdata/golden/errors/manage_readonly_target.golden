@@ -1,1 +1,1 @@
-Error: package "test-pkg" not found
+Error: target directory "/readonly/dir" is missing. Create it with mkdir -p /readonly/dir

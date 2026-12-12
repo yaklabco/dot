@@ -1,0 +1,10 @@
+Dry run mode - no changes will be applied
+
+Plan:
+  + Create directory: <TMPDIR>
+  + Create symlink: <TMPDIR> -> <TMPDIR>
+
+Summary:
+  Directories: 1
+  Symlinks: 1
+  Conflicts: 0

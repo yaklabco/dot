@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -210,7 +213,19 @@ func TestExtractRepoName(t *testing.T) {
 }
 
 func TestCloneCommand_Integration(t *testing.T) {
-	// Integration tests requiring actual repository would go here
-	// Skipped in unit tests
-	t.Skip("requires integration test setup with test repository")
+	s := newSyncSandbox(t)
+	t.Chdir(t.TempDir())
+	_, _, err := workflowCLI(t, "", "config", "init", "--format", "toml")
+	require.NoError(t, err)
+	out, _, err := workflowCLI(t, "", "clone", "--save", s.origin)
+	require.NoError(t, err)
+	require.Contains(t, out, "Installed 1 package")
+	require.Contains(t, out, "config.toml")
+	require.FileExists(t, filepath.Join("origin", "dot-vim", "dot-vimrc"))
+	out, _, err = workflowCLI(t, "", "list", "--format", "json")
+	require.NoError(t, err)
+	var result struct{ Packages []struct{ Name string } }
+	require.NoError(t, json.Unmarshal([]byte(out), &result))
+	require.Len(t, result.Packages, 1)
+	assert.Equal(t, "dot-vim", result.Packages[0].Name)
 }

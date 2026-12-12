@@ -80,6 +80,11 @@ func TestCategorizeSymlink(t *testing.T) {
 			target:  "/home/user/custom/path/file",
 			wantNil: true,
 		},
+		{
+			name:    "similarly named directory",
+			target:  "/home/user/mycargo/bin/tool",
+			wantNil: true,
+		},
 	}
 
 	for _, tt := range tests {

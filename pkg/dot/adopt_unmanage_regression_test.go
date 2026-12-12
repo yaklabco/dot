@@ -1,6 +1,7 @@
 package dot
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"testing"
@@ -60,12 +61,11 @@ func TestAdopt_PreventDoubleAdoption(t *testing.T) {
 	assert.Contains(t, err.Error(), "already managed by dot", "Error should mention file is already managed")
 }
 
-// TestAdopt_RejectSymlinkSource tests that adopting a symlink to an external location warns the user.
-func TestAdopt_RejectSymlinkSource(t *testing.T) {
-	t.Skip("Skipping: requires symlink handling in memfs that's not yet fully implemented")
-	ctx := context.Background()
+func TestAdoptWarnsForExternalSymlink(t *testing.T) {
+	ctx := t.Context()
 	fs := adapters.NewMemFS()
-	logger := adapters.NewNoopLogger()
+	var logs bytes.Buffer
+	logger := adapters.NewConsoleLogger(&logs, "WARN")
 
 	packageDir := "/packages"
 	targetDir := "/home"
@@ -73,6 +73,7 @@ func TestAdopt_RejectSymlinkSource(t *testing.T) {
 	// Setup: Create directory and symlink to it
 	externalPath := "/external/path"
 	testLink := filepath.Join(targetDir, ".test")
+	require.NoError(t, fs.MkdirAll(ctx, targetDir, 0700))
 	require.NoError(t, fs.MkdirAll(ctx, externalPath, 0o755))
 	require.NoError(t, fs.WriteFile(ctx, filepath.Join(externalPath, "file.txt"), []byte("content"), 0o644))
 	require.NoError(t, fs.Symlink(ctx, externalPath, testLink))
@@ -85,14 +86,14 @@ func TestAdopt_RejectSymlinkSource(t *testing.T) {
 		targetDir:  targetDir,
 	}
 
-	// Try to adopt ~/.test - should not error but should log warning
 	plan, err := adoptSvc.PlanAdopt(ctx, []string{testLink}, "test-pkg")
-
-	// Should succeed but with a warning logged
-	// The warning check would require inspecting logger output
-	// For now, we just ensure it doesn't fail
 	require.NoError(t, err)
-	require.NotNil(t, plan)
+	require.NotEmpty(t, plan.Operations)
+	assert.Contains(t, logs.String(), "adopting_symlink")
+	assert.Contains(t, logs.String(), externalPath)
+	actual, err := fs.ReadLink(ctx, testLink)
+	require.NoError(t, err)
+	assert.Equal(t, externalPath, actual)
 }
 
 // TestUnmanage_HandleCorruptedNestedStructure tests unmanaging a package with corrupted nested structure.
@@ -164,7 +165,7 @@ func TestAdoptUnmanage_DirectoryRoundTrip(t *testing.T) {
 	}
 
 	// Adopt .config
-	plan, err := adoptSvc.PlanAdopt(ctx, []string{configDir}, "dot-config")
+	plan, err := adoptSvc.PlanAdopt(ctx, []string{configDir}, "config-files")
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 

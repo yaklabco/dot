@@ -2,11 +2,16 @@ package dot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/yaklabco/dot/internal/cli/shellquote"
 	"github.com/yaklabco/dot/internal/domain"
 	"github.com/yaklabco/dot/internal/executor"
 	"github.com/yaklabco/dot/internal/manifest"
@@ -15,6 +20,8 @@ import (
 
 // UnmanageOptions configures unmanage behavior.
 type UnmanageOptions struct {
+	// Forget drops only the manifest records, preserving all files and links.
+	Forget bool
 	// Purge deletes the package directory instead of restoring files
 	Purge bool
 	// Restore moves adopted files back to target directory (default for adopted packages)
@@ -72,255 +79,236 @@ func (s *UnmanageService) Unmanage(ctx context.Context, packages ...string) erro
 
 // UnmanageWithOptions removes packages with specified options.
 func (s *UnmanageService) UnmanageWithOptions(ctx context.Context, opts UnmanageOptions, packages ...string) error {
-	if len(packages) == 0 {
-		return fmt.Errorf("no packages specified")
-	}
-	s.logger.Info(ctx, "unmanaging_packages", "count", len(packages), "packages", packages)
-
-	targetPathResult := NewTargetPath(s.targetDir)
-	if !targetPathResult.IsOk() {
-		return targetPathResult.UnwrapErr()
-	}
-	targetPath := targetPathResult.Unwrap()
-
-	// Load manifest to check package sources
-	manifestResult := s.manifestSvc.Load(ctx, targetPath)
-	if !manifestResult.IsOk() {
-		err := manifestResult.UnwrapErr()
-		if isManifestNotFoundError(err) {
-			// No manifest means no packages are installed
-			return domain.ErrPackageNotFound{Package: packages[0]}
-		}
-		return err
-	}
-	m := manifestResult.Unwrap()
-
-	// Plan unmanage and restoration operations
-	s.logger.Debug(ctx, "planning_unmanage", "packages", packages)
-	plan, err := s.planUnmanageWithOptions(ctx, m, packages, opts)
-	if err != nil {
-		s.logger.Error(ctx, "plan_failed", "error", err)
-		return err
-	}
-
-	// In cleanup mode, empty operations are expected for orphaned packages
-	// Skip early return to allow manifest cleanup
-	if len(plan.Operations) == 0 && !opts.Cleanup {
-		s.logger.Info(ctx, "nothing_to_unmanage", "packages", packages)
-		return nil
-	}
-
-	// Execute operations if any exist
-	if len(plan.Operations) > 0 {
-		s.logger.Info(ctx, "plan_created", "operations", len(plan.Operations))
-
-		if s.dryRun {
-			s.logger.Info(ctx, "dry_run_plan", "operations", len(plan.Operations))
-			return nil
-		}
-
-		s.logger.Debug(ctx, "executing_plan", "operation_count", len(plan.Operations))
-		result := s.executor.Execute(ctx, plan)
-		if !result.IsOk() {
-			s.logger.Error(ctx, "execution_error", "error", result.UnwrapErr())
-			return result.UnwrapErr()
-		}
-		execResult := result.Unwrap()
-		if !execResult.Success() {
-			s.logger.Error(ctx, "execution_failed", "failed_count", len(execResult.Failed))
-			return ErrMultiple{Errors: execResult.Errors}
-		}
-
-		s.logger.Info(ctx, "execution_successful", "operations", len(execResult.Executed))
-
-		// Clean up empty parent directories left by deleted symlinks
-		s.cleanEmptyParentDirs(ctx, m, packages)
-	}
-
-	// Update manifest to remove packages
-	// In cleanup mode, only remove packages that are actually orphaned
-	packagesToRemove := packages
-	if opts.Cleanup {
-		packagesToRemove = s.filterOrphanedPackages(ctx, m, packages)
-		s.logger.Debug(ctx, "cleanup_mode_filtered", "total", len(packages), "orphaned", len(packagesToRemove))
-	}
-
-	s.logger.Debug(ctx, "removing_packages_from_manifest", "packages", packagesToRemove)
-
-	if err := s.manifestSvc.RemovePackages(ctx, targetPath, packagesToRemove); err != nil {
-		s.logger.Warn(ctx, "failed_to_update_manifest", "packages", packagesToRemove, "error", err)
-		return err
-	}
-
-	s.logger.Debug(ctx, "manifest_updated", "removed", len(packagesToRemove))
-	return nil
+	_, err := s.run(ctx, opts, packages, false, s.dryRun)
+	return err
 }
 
-// UnmanageAll removes all installed packages with specified options.
-// Returns the count of packages unmanaged.
+// UnmanageAll removes all installed packages and counts only affected entries.
 func (s *UnmanageService) UnmanageAll(ctx context.Context, opts UnmanageOptions) (int, error) {
-	s.logger.Info(ctx, "unmanaging_all_packages")
-
-	targetPathResult := NewTargetPath(s.targetDir)
-	if !targetPathResult.IsOk() {
-		return 0, targetPathResult.UnwrapErr()
-	}
-	targetPath := targetPathResult.Unwrap()
-
-	// Load manifest to get all packages
-	manifestResult := s.manifestSvc.Load(ctx, targetPath)
-	if !manifestResult.IsOk() {
-		err := manifestResult.UnwrapErr()
-		if isManifestNotFoundError(err) {
-			s.logger.Info(ctx, "no_manifest_nothing_to_unmanage")
-			return 0, nil
-		}
-		return 0, err
-	}
-	m := manifestResult.Unwrap()
-
-	// Get all package names
-	packages := make([]string, 0, len(m.Packages))
-	for pkgName := range m.Packages {
-		packages = append(packages, pkgName)
-	}
-
-	if len(packages) == 0 {
-		s.logger.Info(ctx, "no_packages_to_unmanage")
-		return 0, nil
-	}
-
-	// Use UnmanageWithOptions for the actual work
-	err := s.UnmanageWithOptions(ctx, opts, packages...)
+	plan, err := s.run(ctx, opts, nil, true, s.dryRun)
 	if err != nil {
 		return 0, err
 	}
-
-	return len(packages), nil
+	return len(plan.Metadata.ChangedPackages), nil
 }
 
-// filterOrphanedPackages returns only the packages that are orphaned.
-func (s *UnmanageService) filterOrphanedPackages(ctx context.Context, m manifest.Manifest, packages []string) []string {
-	orphaned := make([]string, 0, len(packages))
-	for _, pkg := range packages {
-		pkgInfo, exists := m.GetPackage(pkg)
-		if !exists {
-			continue
-		}
-		if s.isPackageOrphaned(ctx, pkg, pkgInfo) {
-			orphaned = append(orphaned, pkg)
-		}
-	}
-	return orphaned
-}
-
-// PlanUnmanage computes the execution plan for unmanaging packages.
+// PlanUnmanage computes the default removal plan.
 func (s *UnmanageService) PlanUnmanage(ctx context.Context, packages ...string) (Plan, error) {
-	if len(packages) == 0 {
+	return s.run(ctx, DefaultUnmanageOptions(), packages, false, true)
+}
+
+// PlanUnmanageWithOptions previews removals, restorations and manifest-only changes.
+func (c *Client) PlanUnmanageWithOptions(ctx context.Context, opts UnmanageOptions, packages ...string) (Plan, error) {
+	return c.unmanageSvc.run(ctx, opts, packages, false, true)
+}
+
+// UnmanageWithResult returns the plan actually executed, including skipped entries.
+func (c *Client) UnmanageWithResult(ctx context.Context, opts UnmanageOptions, packages ...string) (Plan, error) {
+	return c.unmanageSvc.run(ctx, opts, packages, false, c.config.DryRun)
+}
+
+func (s *UnmanageService) run(ctx context.Context, opts UnmanageOptions, names []string, all, preview bool) (Plan, error) {
+	if (opts.Purge && (opts.Cleanup || opts.Forget || opts.Restore)) || (opts.Cleanup && opts.Forget) {
+		return Plan{}, fmt.Errorf("purge, cleanup, forget and restore are incompatible")
+	}
+	if len(names) == 0 && !all {
 		return Plan{}, fmt.Errorf("no packages specified")
 	}
-	s.logger.Debug(ctx, "plan_unmanage_started", "packages", packages)
-
-	targetPathResult := NewTargetPath(s.targetDir)
-	if !targetPathResult.IsOk() {
-		return Plan{}, targetPathResult.UnwrapErr()
+	target := NewTargetPath(s.targetDir)
+	if target.IsErr() {
+		return Plan{}, target.UnwrapErr()
 	}
-	targetPath := targetPathResult.Unwrap()
-
-	// Load manifest
-	s.logger.Debug(ctx, "loading_manifest")
-	manifestResult := s.manifestSvc.Load(ctx, targetPath)
-	if !manifestResult.IsOk() {
-		err := manifestResult.UnwrapErr()
-		// Check if this is a "file not found" error
-		if isManifestNotFoundError(err) {
-			// No manifest means no packages are installed
-			return Plan{}, domain.ErrPackageNotFound{Package: packages[0]}
-		}
-		return Plan{}, err
+	result := s.manifestSvc.Load(ctx, target.Unwrap())
+	if result.IsErr() {
+		return Plan{}, result.UnwrapErr()
 	}
-
-	m := manifestResult.Unwrap()
-	return s.planUnmanageWithOptions(ctx, m, packages, DefaultUnmanageOptions())
+	m := result.Unwrap()
+	if all {
+		names = slices.Sorted(maps.Keys(m.Packages))
+	} else {
+		names = slices.Clone(names)
+		slices.Sort(names)
+		names = slices.Compact(names)
+	}
+	plan, err := s.planUnmanageWithOptions(ctx, m, names, opts)
+	if err != nil || preview || len(plan.Metadata.ChangedPackages) == 0 {
+		return plan, err
+	}
+	return s.applyRemoval(ctx, m, target.Unwrap(), plan)
 }
 
-// planUnmanageWithOptions creates an unmanage plan with restoration/purge/cleanup logic.
-func (s *UnmanageService) planUnmanageWithOptions(ctx context.Context, m manifest.Manifest, packages []string, opts UnmanageOptions) (Plan, error) {
-	s.logger.Debug(ctx, "manifest_loaded", "installed_packages", len(m.Packages))
+func (s *UnmanageService) applyRemoval(ctx context.Context, m manifest.Manifest, target TargetPath, plan Plan) (Plan, error) {
+	commit := func() error {
+		return s.manifestSvc.RemovePackages(ctx, target, plan.Metadata.ChangedPackages)
+	}
+	if len(plan.Operations) == 0 {
+		return plan, commit()
+	}
 
-	// Build operations for each package
-	var operations []Operation
+	if err := executeWithStaging(ctx, s.executor, s.fs, plan, commit); err != nil {
+		return Plan{}, err
+	}
+	s.cleanEmptyParentDirs(ctx, m, plan.Metadata.ChangedPackages)
+	return plan, nil
+}
+
+func (s *UnmanageService) planUnmanageWithOptions(ctx context.Context, m manifest.Manifest, packages []string, opts UnmanageOptions) (Plan, error) {
+	plan := Plan{PackageOperations: make(map[string][]OperationID)}
+	plan.Metadata.PackageCount = len(packages)
 	for _, pkg := range packages {
-		pkgInfo, exists := m.GetPackage(pkg)
+		info, exists := m.GetPackage(pkg)
 		if !exists {
 			return Plan{}, domain.ErrPackageNotFound{Package: pkg}
 		}
-
-		s.logger.Debug(ctx, "planning_package", "package", pkg, "source", pkgInfo.Source, "links", len(pkgInfo.Links))
-
-		// Cleanup mode: skip operations for orphaned packages (manifest will be cleaned up regardless)
-		if opts.Cleanup {
-			isOrphaned := s.isPackageOrphaned(ctx, pkg, pkgInfo)
-			if isOrphaned {
-				s.logger.Info(ctx, "orphaned_package_will_be_cleaned", "package", pkg)
-				// Skip filesystem operations for orphaned packages
-				// Manifest cleanup happens after execution
-				continue
-			} else {
-				s.logger.Info(ctx, "package_not_orphaned_skipping_cleanup", "package", pkg)
-				// In cleanup mode, only process orphaned packages
-				continue
-			}
+		if !validPackagePath(pkg) || pkg != info.Name {
+			return Plan{}, fmt.Errorf("invalid manifest package %q", pkg)
 		}
-
-		// Delete symlinks, recording the destination each link currently
-		// points at so execution can verify it and rollback can restore it.
-		for _, link := range pkgInfo.Links {
-			targetFilePath := s.targetDir + "/" + link
-			targetPathResult := NewTargetPath(targetFilePath)
-			if !targetPathResult.IsOk() {
-				continue
-			}
-			id := OperationID(fmt.Sprintf("unmanage-link-%s", link))
-			if dest, err := s.fs.ReadLink(ctx, targetFilePath); err == nil {
-				operations = append(operations, NewLinkDeleteWithDestination(id, targetPathResult.Unwrap(), dest))
-			} else {
-				operations = append(operations, NewLinkDelete(id, targetPathResult.Unwrap()))
-			}
+		if opts.Cleanup && !s.isPackageOrphaned(ctx, pkg, info) {
+			plan.Metadata.SkippedPackages = append(plan.Metadata.SkippedPackages, pkg)
+			continue
 		}
+		plan.Metadata.ChangedPackages = append(plan.Metadata.ChangedPackages, pkg)
+		for _, path := range info.Backups {
+			plan.Metadata.RetainedBackups = append(plan.Metadata.RetainedBackups, path)
+		}
+		for _, paths := range info.PriorBackups {
+			plan.Metadata.RetainedBackups = append(plan.Metadata.RetainedBackups, paths...)
+		}
+		if opts.Cleanup || opts.Forget {
+			continue
+		}
+		ops, err := s.removalOperations(ctx, info, opts)
+		if err != nil {
+			return Plan{}, err
+		}
+		for _, op := range ops {
+			plan.PackageOperations[pkg] = append(plan.PackageOperations[pkg], op.ID())
+		}
+		plan.Operations = append(plan.Operations, ops...)
+	}
+	slices.Sort(plan.Metadata.RetainedBackups)
+	plan.Metadata.OperationCount = len(plan.Operations)
+	return plan, nil
+}
 
-		// Handle adopted packages
-		if pkgInfo.Source == manifest.SourceAdopted && opts.Restore && !opts.Purge {
-			// Restore files from package back to target
-			s.logger.Debug(ctx, "adding_restore_operations", "package", pkg)
-			restoreOps, err := s.createRestoreOperations(ctx, pkg, pkgInfo.Links)
-			if err != nil {
-				s.logger.Warn(ctx, "failed_to_create_restore_operations", "package", pkg, "error", err)
-			} else {
-				operations = append(operations, restoreOps...)
-			}
-		} else if opts.Purge {
-			// Delete package directory recursively
-			s.logger.Debug(ctx, "adding_purge_operations", "package", pkg)
-			pkgPath := filepath.Join(s.packageDir, pkg)
-			pkgPathResult := NewFilePath(pkgPath)
-			if pkgPathResult.IsErr() {
-				return Plan{}, fmt.Errorf("invalid package path %s: %w", pkgPath, pkgPathResult.UnwrapErr())
-			}
-			id := OperationID(fmt.Sprintf("unmanage-purge-%s", pkg))
-			operations = append(operations, NewDirRemoveAll(id, pkgPathResult.Unwrap()))
+func (s *UnmanageService) removalOperations(ctx context.Context, info manifest.PackageInfo, opts UnmanageOptions) ([]Operation, error) {
+	pkg := info.Name
+	if err := checkDirectories(ctx, s.fs, s.packageDir, pkg); err != nil {
+		return nil, err
+	}
+	var ops []Operation
+	for _, link := range info.Links {
+		dest, found, err := s.ownedLink(ctx, info, link)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			target := NewTargetPath(filepath.Join(s.targetDir, link)).Unwrap()
+			ops = append(ops, NewLinkDeleteWithDestination(OperationID("unmanage-link-"+link), target, dest))
 		}
 	}
+	if info.Source == manifest.SourceAdopted && opts.Restore {
+		restore, err := s.createRestoreOperations(ctx, info)
+		if err != nil {
+			return nil, fmt.Errorf("cannot restore %s: %w", pkg, err)
+		}
+		ops = append(ops, restore...)
+	}
+	if opts.Purge {
+		purge, err := s.purgeOperations(ctx, info)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, purge...)
+	}
+	return ops, nil
+}
 
-	s.logger.Debug(ctx, "plan_unmanage_completed", "operations", len(operations))
+func (s *UnmanageService) purgeOperations(ctx context.Context, info manifest.PackageInfo) ([]Operation, error) {
+	pkg := info.Name
+	var ops []Operation
+	if store, ok := s.manifestSvc.store.(*manifest.FSManifestStore); ok {
+		other, err := store.OtherTarget(ctx, NewTargetPath(s.targetDir).Unwrap(), pkg)
+		if err != nil {
+			return nil, err
+		}
+		if other != "" {
+			return nil, fmt.Errorf("cannot purge %q while its source overlaps another package installed in %q", pkg, other)
+		}
+	}
+	path := filepath.Join(s.packageDir, pkg)
+	if s.fs.Exists(ctx, path) {
+		ops = append(ops, NewDirRemoveAll(OperationID("purge-"+pkg), NewFilePath(path).Unwrap()))
+	}
+	layout := layoutPath(path, true)
+	if info.Source == manifest.SourceAdopted && s.fs.Exists(ctx, layout) {
+		if _, _, err := readLayout(ctx, s.fs, path); err != nil {
+			return nil, err
+		}
+		ops = append(ops, NewDirRemoveAll(OperationID("purge-layout-"+pkg), NewFilePath(layout).Unwrap()))
+	}
+	return ops, nil
+}
 
-	return Plan{
-		Operations: operations,
-		Metadata: PlanMetadata{
-			PackageCount:   len(packages),
-			OperationCount: len(operations),
-		},
-	}, nil
+func (s *UnmanageService) ownedLink(ctx context.Context, info manifest.PackageInfo, link string) (string, bool, error) {
+	if !localMember(link) {
+		return "", false, fmt.Errorf("invalid manifest link %q", link)
+	}
+	if err := checkDirectories(ctx, s.fs, s.targetDir, filepath.Dir(link)); err != nil {
+		return "", false, err
+	}
+	path := filepath.Join(s.targetDir, link)
+	fi, err := s.fs.Lstat(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return "", false, ErrConflict{Path: path, Reason: "expected a symlink but found a regular file or directory"}
+	}
+	dest, err := s.fs.ReadLink(ctx, path)
+	if err != nil {
+		return "", false, err
+	}
+	return dest, true, s.checkOwnership(info, link, dest)
+}
+
+func (s *UnmanageService) checkOwnership(info manifest.PackageInfo, link, dest string) error {
+	target := filepath.Join(s.targetDir, link)
+	root := filepath.Join(s.packageDir, info.Name)
+	actual := domain.LinkDestination(s.fs, target, dest)
+	expected := root
+	if member, ok := info.Members[link]; ok {
+		expected = filepath.Join(root, member.Path)
+		if filepath.IsLocal(member.Path) && actual == expected {
+			return nil
+		}
+	} else if rel, err := filepath.Rel(root, actual); err == nil && legacyLinkMatches(info, link, rel) {
+		return nil
+	} else {
+		expected = filepath.Join(root, translatePathComponents(link))
+	}
+	command := shellquote.Join("dot", "--dir", s.packageDir, "--target", s.targetDir, "unmanage", "--forget", "--", info.Name)
+	return ErrConflict{Path: target, Reason: fmt.Sprintf("link points to %q, expected %q. Use %s to drop stale ownership without deleting files", actual, expected, command)}
+}
+
+// Without an exact member record, only accept destinations that map back
+// to this target in a supported legacy layout.
+func legacyLinkMatches(info manifest.PackageInfo, link, member string) bool {
+	if !filepath.IsLocal(member) {
+		return false
+	}
+	if member == "." {
+		return info.Source == manifest.SourceAdopted && len(info.Links) == 1
+	}
+	for _, relative := range []string{member, scanner.TranslatePathAll(member)} {
+		if link == relative || link == filepath.Join(scanner.TranslatePackageName(info.Name), relative) {
+			return true
+		}
+	}
+	return false
 }
 
 // cleanEmptyParentDirs removes empty directories left behind after symlink deletion.
@@ -396,75 +384,6 @@ func (s *UnmanageService) isPackageOrphaned(ctx context.Context, pkg string, pkg
 	return false
 }
 
-// createRestoreOperations creates operations to restore adopted files back to target.
-// Files are copied (not moved) so they remain in the package directory.
-func (s *UnmanageService) createRestoreOperations(ctx context.Context, pkg string, links []string) ([]Operation, error) {
-	operations := make([]Operation, 0, len(links))
-
-	for _, link := range links {
-		// The link in manifest is the target path (e.g., ".ssh")
-		// With flat structure, package root contains the directory contents
-		// So for link ".ssh", we copy from package root to target ".ssh"
-
-		targetFilePath := filepath.Join(s.targetDir, link)
-		pkgRootPath := filepath.Join(s.packageDir, pkg)
-
-		// Check if the target link was a directory
-		// If manifest has link ".ssh", check if package root is the directory
-		if !s.fs.Exists(ctx, pkgRootPath) {
-			s.logger.Warn(ctx, "package_directory_not_found", "package", pkg, "path", pkgRootPath)
-			continue
-		}
-
-		// Check if package root is a directory with contents
-		isDir, err := s.fs.IsDir(ctx, pkgRootPath)
-		if err != nil {
-			s.logger.Warn(ctx, "failed_to_check_package_type", "path", pkgRootPath, "error", err)
-			continue
-		}
-
-		if isDir {
-			// Handle directory package restoration (including corrupted structures)
-			dirOps := s.createDirectoryRestoreOperations(ctx, pkg, link, pkgRootPath, targetFilePath)
-			operations = append(operations, dirOps...)
-		} else {
-			// Single file adoption - old behavior
-			// For files, the package structure is pkg/dot-filename
-			linkDir := filepath.Dir(link)
-			linkBase := filepath.Base(link)
-
-			pkgFileName := scanner.UntranslateDotfile(linkBase)
-
-			var pkgFilePath string
-			if linkDir == "." {
-				pkgFilePath = filepath.Join(s.packageDir, pkg, pkgFileName)
-			} else {
-				pkgFilePath = filepath.Join(s.packageDir, pkg, linkDir, pkgFileName)
-			}
-
-			if !s.fs.Exists(ctx, pkgFilePath) {
-				s.logger.Warn(ctx, "package_file_not_found", "package", pkg, "file", pkgFilePath)
-				continue
-			}
-
-			sourceResult := NewFilePath(pkgFilePath)
-			if !sourceResult.IsOk() {
-				continue
-			}
-
-			destResult := NewFilePath(targetFilePath)
-			if !destResult.IsOk() {
-				continue
-			}
-
-			id := OperationID(fmt.Sprintf("restore-copy-%s-%s", pkg, link))
-			operations = append(operations, NewFileBackup(id, sourceResult.Unwrap(), destResult.Unwrap()))
-		}
-	}
-
-	return operations, nil
-}
-
 // createDirectoryRestoreOperations handles restoration of directory packages.
 // Detects and handles corrupted nested structures.
 func (s *UnmanageService) createDirectoryRestoreOperations(ctx context.Context, pkg, link, pkgRootPath, targetFilePath string) []Operation {
@@ -536,4 +455,47 @@ func (s *UnmanageService) createCorruptedStructureRepair(ctx context.Context, pk
 
 	id := OperationID(fmt.Sprintf("repair-nested-%s", pkg))
 	return []Operation{NewDirCopy(id, sourceResult.Unwrap(), destResult.Unwrap())}
+}
+
+// createRestoreOperations restores each adopted member to its original path.
+// Legacy packages lack a mapping, so first try the encoded nested filename.
+func (s *UnmanageService) createRestoreOperations(ctx context.Context, info manifest.PackageInfo) ([]Operation, error) {
+	root := filepath.Join(s.packageDir, info.Name)
+	ops := make([]Operation, 0, len(info.Links))
+	for _, link := range info.Links {
+		target := filepath.Join(s.targetDir, link)
+		member, recorded := info.Members[link]
+		if !recorded {
+			member.Path = translatePathComponents(link)
+			if !s.fs.Exists(ctx, filepath.Join(root, member.Path)) {
+				ops = append(ops, s.createDirectoryRestoreOperations(ctx, info.Name, link, root, target)...)
+				continue
+			}
+		} else if !member.Adopted {
+			continue
+		}
+		if !filepath.IsLocal(member.Path) {
+			return nil, fmt.Errorf("invalid package member %q", member.Path)
+		}
+		if err := checkDirectories(ctx, s.fs, root, filepath.Dir(member.Path)); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(root, member.Path)
+		fi, err := s.fs.Lstat(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		if fi.IsDir() != member.Directory || (fi.Mode()&os.ModeSymlink != 0) != member.Symlink {
+			return nil, fmt.Errorf("package member %q changed type", path)
+		}
+		src := NewFilePath(path).Unwrap()
+		dest := NewFilePath(target).Unwrap()
+		id := OperationID("restore-" + link)
+		if member.Directory {
+			ops = append(ops, NewDirCopy(id, src, dest))
+		} else {
+			ops = append(ops, NewFileBackup(id, src, dest))
+		}
+	}
+	return ops, nil
 }

@@ -28,8 +28,12 @@ func TestCloneBootstrapCommand_Flags(t *testing.T) {
 	require.NotNil(t, outputFlag)
 	assert.Equal(t, "o", outputFlag.Shorthand)
 
-	dryRunFlag := cmd.Flags().Lookup("dry-run")
+	root := NewRootCommand("dev", "none", "unknown")
+	bootstrapCmd, _, err := root.Find([]string{"clone", "bootstrap"})
+	require.NoError(t, err)
+	dryRunFlag := bootstrapCmd.InheritedFlags().Lookup("dry-run")
 	require.NotNil(t, dryRunFlag)
+	assert.Equal(t, "n", dryRunFlag.Shorthand)
 
 	manifestFlag := cmd.Flags().Lookup("from-manifest")
 	require.NotNil(t, manifestFlag)

@@ -1,372 +1,133 @@
 # Updates and Version Management
 
-dot includes built-in functionality to check for and install updates to the application itself.
+Use `dot upgrade --check-only` to compare your installed version with a GitHub
+release. Use `dot config upgrade` separately to [migrate a configuration file](04-configuration.md#upgrading-configuration).
 
 ## Upgrade Command
 
-The `dot upgrade` command checks for new versions from GitHub and can automatically upgrade dot using your system's package manager.
-
-### Basic Usage
-
-```bash
-# Check for and install updates interactively
-dot upgrade
-
-# Check for updates without installing
+```sh
+dot --version
 dot upgrade --check-only
-
-# Upgrade without confirmation prompt
-dot upgrade --yes
+dot --dry-run upgrade --yes
 ```
 
-### How It Works
-
-The upgrade command:
-
-1. Queries the GitHub releases API for the latest version
-2. Compares the latest version with your current version
-3. Displays release information including version numbers and release notes
-4. Offers to upgrade using your configured package manager
-5. Executes the appropriate package manager command to perform the upgrade
+The check displays the installed version, the latest eligible release and its URL
+when an update is available. A dry run can contact the release service to prepare
+the plan. It never starts a package manager, even with `--yes`.
 
 ### Package Managers
 
-dot supports the following package managers for automated upgrades:
+Verify which package manager installed this copy of dot before running a command.
+An available executable alone cannot establish which package owns it.
+Package repositories may offer a different version from the GitHub release.
 
-- **brew** (Homebrew) - macOS and Linux
-- **apt** - Debian/Ubuntu
-- **yum** - RHEL/CentOS (legacy)
-- **dnf** - Fedora/RHEL 8+
-- **pacman** - Arch Linux
-- **zypper** - openSUSE
-- **manual** - Download from GitHub releases
+| `update.package_manager` | Command or action |
+|---|---|
+| `auto` (default) | Show the detected manager's command for manual review, or provide the release URL. |
+| `manual` | Print the release URL for manual installation. |
+| `brew` | `brew upgrade dot` |
+| `apt` | `sudo apt-get install --only-upgrade -y dot` |
+| `dnf` | `sudo dnf upgrade -y dot` |
+| `yum` | `sudo yum upgrade -y dot` |
+| `zypper` | `sudo zypper update -y dot` |
+| `pacman` | Display `sudo pacman -Syu dot` for manual review only. |
 
-The package manager is auto-detected by default, but can be explicitly configured.
+**Pacman refreshes package databases and performs a full system upgrade.**
+Dot never starts Pacman automatically. Other managers can update dependencies.
+The commands beginning with `sudo` run with elevated privileges.
+
+If Homebrew installed this copy, for example, configure it and preview the plan.
+
+```sh
+dot config set update.package_manager brew
+dot config get update.package_manager --show-origin
+dot --dry-run upgrade
+```
+
+For an explicitly selected package manager that supports installation,
+`dot upgrade` shows the command and asks for confirmation. Answering no cancels
+the installation. `--yes` skips dot's prompt. `--batch` requires `--yes` for
+installation and leaves the child process without stdin. The package manager
+may still require credentials or its own configuration.
+
+```sh
+dot upgrade
+dot --version
+```
+
+A failed package manager returns an error. Check its diagnostics and verify
+the installed version before retrying.
 
 ### Configuration
 
-Upgrade behavior is configured in `~/.config/dot/config.yaml`:
-
-Values shown are the defaults.
+These are the update defaults in the [configuration reference](04-configuration.md#update).
 
 ```yaml
 update:
-  # Automatic version checking at startup (default: true)
   check_on_startup: true
-
-  # Frequency of version checks in hours (0 = always check, -1 = never)
   check_frequency: 24
-
-  # Package manager to use: auto, brew, apt, yum, pacman, dnf, zypper, manual
   package_manager: auto
-
-  # GitHub repository for releases
   repository: yaklabco/dot
-
-  # Include pre-release versions
   include_prerelease: false
 ```
 
-None of the `update` keys are bound to environment variables; they can only be
-set in the configuration file.
+Each field also accepts an environment override. For example, this command checks
+for prereleases for one invocation.
 
-### Package Manager Configuration
-
-#### Automatic Detection
-
-By default, dot automatically detects your package manager:
-
-```yaml
-update:
-  package_manager: auto
+```sh
+env DOT_UPDATE_INCLUDE_PRERELEASE=true dot upgrade --check-only
 ```
 
-On macOS, Homebrew is preferred if available. Otherwise dot returns the first available manager in this order: brew, apt, dnf, yum, pacman, zypper. If none is found, the manual fallback is used.
-
-#### Explicit Configuration
-
-To use a specific package manager:
-
-```yaml
-update:
-  package_manager: brew
-```
-
-#### Manual Upgrades
-
-If your package manager is not supported or you installed dot manually:
-
-```yaml
-update:
-  package_manager: manual
-```
-
-When set to manual, `dot upgrade` will display the GitHub releases URL and instructions for manual download.
+Use `update.repository` in `owner/repo` form to select another GitHub release
+source. The package manager still targets the package named `dot`. If you use
+a fork, check that the package provides your intended build or choose `manual`.
 
 ## Startup Version Checking
 
-dot checks for a new version at startup and prints a notification when one is
-available. This is enabled by default (`check_on_startup: true`,
-`check_frequency: 24`) for release builds. Builds reporting version `dev` never
-check.
+Release builds can show a cached update notice on interactive stderr. A refresh
+runs in the background when due. Local work can finish before a refresh completes.
+A short command may exit before the result is saved. The first invocation with an
+empty cache shows no notice. For an immediate answer, run `dot upgrade --check-only`.
 
-### Configuring Startup Checks
+Dot saves successful checks in `update-check.json` beside the user configuration.
+The cache records the repository, prerelease preference, latest version and release
+URL. A failed refresh leaves the last successful result in place.
 
-```yaml
-update:
-  check_on_startup: true
-  check_frequency: 24
-```
+Startup notices and refreshes are skipped for development builds, help, completions,
+configuration commands, explicit upgrades, nonterminal diagnostics, JSON or YAML
+queries, JSON logging, quiet mode, batch mode and dry runs.
 
 ### Check Frequency
 
-The `check_frequency` setting controls how often dot checks for updates:
+| Value in `update.check_frequency` | Behavior |
+|---|---|
+| `24` | Refresh at most once per day after a successful check. |
+| Positive integer | Wait that many hours between successful checks. |
+| `0` | Attempt a refresh on every eligible invocation. |
+| `-1` | Disable startup checks. |
 
-- **24** (default) - Check once per day
-- **168** - Check once per week
-- **0** - Check on every invocation (not recommended)
-- **-1** or disabled - Never check automatically
+Disable startup checks independently of manual checks.
 
-### Notification Display
-
-When an update is available, dot prints two plain lines:
-
+```sh
+dot config set update.check_on_startup false
+dot upgrade --check-only
 ```
-New version available: v0.6.4 -> v0.6.5
-Run dot upgrade to update
-```
-
-The notification:
-- Appears before command execution
-- Blocks the command for up to 3 seconds while the GitHub API is queried, then gives up silently
-- Only runs once per `check_frequency` period
-- Fails silently when the network is unavailable
-
-### Disabling Startup Checks
-
-To disable automatic update checks:
-
-```yaml
-update:
-  check_on_startup: false
-```
-
-Or use check frequency -1:
-
-```yaml
-update:
-  check_on_startup: true
-  check_frequency: -1
-```
-
-## Pre-Release Versions
-
-To include pre-release versions (beta, alpha, rc) in update checks:
-
-```yaml
-update:
-  include_prerelease: true
-```
-
-When enabled:
-- `dot upgrade --check-only` will show pre-release versions
-- `dot upgrade` will offer to install pre-release versions
-- Startup notifications will include pre-release versions
-
-**Note:** Pre-release versions may contain bugs and are not recommended for production use.
-
-## Custom Repository
-
-If you maintain a fork or custom build of dot, configure the repository:
-
-```yaml
-update:
-  repository: your-username/dot
-```
-
-The repository must follow the same release structure as the official dot repository.
 
 ## Troubleshooting
 
-### Upgrade Command Not Available
+- **Development build.** A build without a comparable release version cannot
+  check for upgrades. Rebuild from source or install a published release.
+- **No matching release.** Check `update.repository` and whether the repository
+  publishes only prereleases. Inspect `update.include_prerelease`.
+- **Offline or temporary service failure.** Check connectivity and proxy settings.
+  Use `dot -v upgrade --check-only` for the underlying error. Configurable
+  [network settings](04-configuration.md#network) include HTTP, connection and TLS timeouts.
+- **Bad configuration or missing manager.** Use `dot config path` and
+  `dot config get update.package_manager --show-origin` to identify the active
+  value. Fix the invalid file or variable first. An unavailable explicitly
+  selected manager produces an error and a manual download option.
 
-If `dot upgrade` is not available, your version of dot may be too old. Update manually:
+## Navigation
 
-**Homebrew:**
-```bash
-brew upgrade dot
-```
-
-**Manual:**
-Download the latest release from https://github.com/yaklabco/dot/releases
-
-### Network Errors
-
-Version checking requires internet access to GitHub's API. If you're behind a proxy or firewall:
-
-- Set appropriate HTTP_PROXY/HTTPS_PROXY environment variables
-- Or disable automatic checks with `check_on_startup: false`
-
-### Package Manager Not Found
-
-If dot cannot find your package manager:
-
-1. Verify the package manager is installed
-2. Ensure it's in your PATH
-3. Or set `package_manager: manual` and upgrade manually
-
-### Permission Errors
-
-Package manager upgrades typically require sudo access. If you get permission errors:
-
-- Ensure your user has sudo privileges
-- Or use `package_manager: manual` for user-space installations
-
-## Security Considerations
-
-### GitHub API Rate Limits
-
-GitHub's API has rate limits for unauthenticated requests:
-- 60 requests per hour per IP address
-- Startup checks count toward this limit
-- Recommendation: Use `check_frequency: 24` or higher
-
-### Verification
-
-The upgrade command:
-- Uses HTTPS for all GitHub API requests
-- Delegates actual download and installation to your package manager
-- Never downloads or executes arbitrary code directly
-
-Your package manager handles:
-- Download verification
-- Signature checking
-- Secure installation
-
-### Privacy
-
-Version checking:
-- Makes HTTPS requests to https://api.github.com
-- Sends standard HTTP headers (User-Agent: dot-updater)
-- Does not transmit any personal information
-- Does not track usage or analytics
-
-## Best Practices
-
-1. **Enable startup checks for workstations**
-   ```yaml
-   check_on_startup: true
-   check_frequency: 168  # Weekly
-   ```
-
-2. **Disable for CI/CD environments**
-   ```yaml
-   check_on_startup: false
-   ```
-
-3. **Stay on stable releases**
-   ```yaml
-   include_prerelease: false
-   ```
-
-4. **Use appropriate check frequency**
-- Workstations: 24-168 hours (daily to weekly)
-- Servers: 168+ hours (weekly or longer)
-- CI/CD: disabled
-
-5. **Test upgrades in development first**
-   ```bash
-   dot upgrade --check-only  # See what's available
-   dot upgrade               # Upgrade in dev environment
-   # Test thoroughly before upgrading production
-   ```
-
-## Examples
-
-### Check for Updates
-
-```bash
-# See if update is available
-$ dot upgrade --check-only
-
-Checking for updates...
-
-ⓘ A new version is available!
-
-  Current version:  v0.6.4
-  Latest version:   v0.6.5
-  Release URL:      https://github.com/yaklabco/dot/releases/tag/v0.6.5
-
-Release Notes:
-  - Collision-free backup names
-  - Rollback detached from cancellation
-  ...
-
-Run dot upgrade to upgrade.
-```
-
-`Checking for updates...` is printed unconditionally, including with
-`--check-only`. Release notes are truncated after ten lines. When no update is
-available the command prints
-`✓ You are already running the latest version (v0.6.5)` and exits 0.
-
-### Interactive Upgrade
-
-```bash
-$ dot upgrade
-
-Checking for updates...
-
-ⓘ A new version is available!
-
-  Current version:  v0.6.4
-  Latest version:   v0.6.5
-  Release URL:      https://github.com/yaklabco/dot/releases/tag/v0.6.5
-
-Release Notes:
-  - Collision-free backup names
-  - Rollback detached from cancellation
-
-Package manager: brew
-Upgrade command: brew upgrade dot
-
-Do you want to upgrade now? [y/N]: y
-
-→ Upgrading...
-
-==> Fetching dot
-...
-✓ Upgrade completed
-Run dot --version to verify the new version.
-```
-
-### Automated Upgrade
-
-```bash
-# Non-interactive upgrade (useful for scripts)
-dot upgrade --yes
-```
-
-### Configuration Example
-
-Complete update configuration:
-
-```yaml
-# ~/.config/dot/config.yaml
-update:
-  # Check for updates at startup
-  check_on_startup: true
-  
-  # Check weekly
-  check_frequency: 168
-  
-  # Use Homebrew on macOS
-  package_manager: auto
-  
-  # Official repository
-  repository: yaklabco/dot
-  
-  # Stable releases only
-  include_prerelease: false
-```
+**[Back to Main README](../../README.md)** | [User Guide Index](index.md) | [Documentation Index](../README.md)
 
