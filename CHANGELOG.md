@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.8.0](https://github.com/yaklabco/dot/compare/v0.7.0...v0.8.0) (2026-12-12)
+
+
+### Features
+
+* **adopt:** keep adopted layouts portable across machines ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **clone:** preview package selection and resume a saved checkout ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **config:** show setting origins and choose the file to edit ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **sync:** add staged-only pushes and optional package health checks ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+
+
+### Bug Fixes
+
+* **adopt:** keep the selected file after ignoring another and restore nested paths ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **cli:** honor dry runs, batch input and structured diagnostics across commands ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **doctor:** save triage changes only after confirmation ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **manage:** preserve working links and backups when a refresh fails ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **sync:** stop before publishing unresolved conflicts and retry pending pushes ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* **upgrade:** keep previews from invoking a package manager ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+
+
+### Tests
+
+* **cli:** exercise clone, adoption and recovery with disposable homes ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+* isolate signal test environment ([aeea259](https://github.com/yaklabco/dot/commit/aeea259f98f04e3cb28cadbc4abf67cb8ce85ba5))
+
+
+### Build System
+
+* **release:** publish the Homebrew formula to the org tap ([#99](https://github.com/yaklabco/dot/issues/99)) ([91ed8a2](https://github.com/yaklabco/dot/commit/91ed8a2b9ff7d572c9ec08787d090039a5400d2d))
+* update the Go toolchain and Git dependencies and refresh Nix vendoring ([cb95b8e](https://github.com/yaklabco/dot/commit/cb95b8ed379d47fc18c072ffdf9d40a6f6058586))
+
 ## [0.7.0](https://github.com/yaklabco/dot/compare/v0.6.6...v0.7.0) (2026-08-12)
 
 
