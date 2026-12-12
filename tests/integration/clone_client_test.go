@@ -6,29 +6,51 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/yaklabco/dot/internal/adapters"
 	"github.com/yaklabco/dot/internal/bootstrap"
+	"github.com/yaklabco/dot/pkg/dot"
 )
 
-// TestCloneCommand_EndToEnd tests the complete clone workflow using the public Client API.
-// Note: This is a placeholder for full end-to-end testing which requires:
-// - Actual git repository (or mock git cloner)
-// - Full client setup with all dependencies
-// - Network access for real cloning tests
-//
-// The TestBootstrapConfigLoading tests below provide comprehensive integration testing
-// for the bootstrap configuration aspect of the clone feature.
+// TestCloneCommand_EndToEnd exercises profile selection and provenance on disk.
 func TestCloneCommand_EndToEnd(t *testing.T) {
-	t.Skip("placeholder for future end-to-end clone testing with real git repository")
-
-	// Future implementation would:
-	// 1. Clone a test repository (e.g., github.com/yaklabco/dot-test-fixture)
-	// 2. Verify bootstrap config is loaded
-	// 3. Verify packages are installed according to profile
-	// 4. Verify manifest contains repository tracking info
-	// 5. Verify symlinks are created correctly
+	t.Setenv("HOME", t.TempDir())
+	origin := t.TempDir()
+	require.NoError(t, setupMockRepository(t, origin))
+	repo, err := git.PlainInit(origin, false)
+	require.NoError(t, err)
+	tree, err := repo.Worktree()
+	require.NoError(t, err)
+	require.NoError(t, tree.AddWithOptions(&git.AddOptions{All: true}))
+	commit, err := tree.Commit("sample dotfiles", &git.CommitOptions{
+		Author: &object.Signature{Name: "Dot test", Email: "dot@example.test"},
+	})
+	require.NoError(t, err)
+	cfg := dot.Config{
+		PackageDir: t.TempDir(), TargetDir: t.TempDir(), ManifestDir: t.TempDir(),
+		Batch: true, PackageNameMapping: true, FS: dot.NewOSFilesystem(), Logger: dot.NewNoopLogger(),
+	}
+	client, err := dot.NewClient(cfg)
+	require.NoError(t, err)
+	require.NoError(t, client.Clone(t.Context(), origin, dot.CloneOptions{}))
+	link := filepath.Join(cfg.TargetDir, ".vim", "vimrc")
+	actual, err := filepath.EvalSymlinks(link)
+	require.NoError(t, err)
+	want, err := filepath.EvalSymlinks(filepath.Join(cfg.PackageDir, "dot-vim", "vimrc"))
+	require.NoError(t, err)
+	assert.Equal(t, want, actual)
+	assert.NoDirExists(t, filepath.Join(cfg.TargetDir, ".zsh"))
+	reopened, err := dot.NewClient(cfg)
+	require.NoError(t, err)
+	info, exists, err := reopened.RepositoryInfo(t.Context())
+	require.NoError(t, err)
+	require.True(t, exists)
+	assert.Equal(t, commit.String(), info.CommitSHA)
+	assert.Equal(t, "minimal", info.Profile)
+	assert.Equal(t, origin, info.URL)
 }
 
 // setupMockRepository creates a mock dotfiles repository structure.
