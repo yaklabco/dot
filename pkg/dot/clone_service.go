@@ -4,33 +4,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"github.com/yaklabco/dot/internal/config"
 
 	"github.com/yaklabco/dot/internal/adapters"
 	"github.com/yaklabco/dot/internal/bootstrap"
 	"github.com/yaklabco/dot/internal/cli/selector"
 	"github.com/yaklabco/dot/internal/cli/terminal"
-	"github.com/yaklabco/dot/internal/config"
 	"github.com/yaklabco/dot/internal/manifest"
+	"github.com/yaklabco/dot/internal/planner"
 	"github.com/yaklabco/dot/internal/scanner"
 )
 
 // CloneService handles repository cloning and package installation.
 type CloneService struct {
-	fs         FS
-	logger     Logger
-	manageSvc  *ManageService
-	cloner     adapters.GitCloner
-	selector   selector.PackageSelector
-	packageDir string
-	targetDir  string
-	dryRun     bool
+	fs            FS
+	logger        Logger
+	manageSvc     *ManageService
+	cloner        adapters.GitCloner
+	selector      selector.PackageSelector
+	packageDir    string
+	targetDir     string
+	dryRun        bool
+	batch, quiet  bool
+	output        io.Writer
+	prefix        string
+	defaultPolicy planner.ResolutionPolicy
 
 	// manifestStore is the store repository info is written to. It is the
 	// same store every other command reads from.
@@ -72,11 +78,18 @@ func newCloneService(
 		targetDir:     targetDir,
 		dryRun:        dryRun,
 		hostname:      os.Hostname,
+		output:        os.Stdout,
 	}
 }
 
 // CloneOptions configures repository cloning behavior.
 type CloneOptions struct {
+	// Resume installs from a matching local origin without fetching.
+	Resume bool
+	// CheckoutOnly leaves the installation for a later invocation.
+	CheckoutOnly bool
+	// AllowOverwrite grants permission to honor a destructive bootstrap policy.
+	AllowOverwrite bool
 	// Profile specifies which bootstrap profile to use.
 	// If empty, uses default profile or interactive selection.
 	Profile string
@@ -93,180 +106,263 @@ type CloneOptions struct {
 	Branch string
 }
 
-// Clone clones a repository and installs packages.
-//
-// Workflow:
-//  1. Validate packageDir is empty (unless Force=true)
-//  2. Resolve authentication from environment
-//  3. Clone repository to packageDir
-//  4. Load bootstrap config if present, resolving the host profile from
-//     its machines section when no profile was requested
-//  5. Select packages (profile, interactive, or all)
-//  6. Filter packages by current platform
-//  7. Install selected packages via ManageService
-//  8. Update manifest with repository information
-func (s *CloneService) Clone(ctx context.Context, repoURL string, opts CloneOptions) error {
-	s.logger.Info(ctx, "clone_operation_started", "url", repoURL, "package_dir", s.packageDir)
+// CloneResult distinguishes a retained checkout from a completed installation.
+type CloneResult struct {
+	Checkout  bool
+	Profile   string
+	Installed int
+}
 
-	// Validate package directory
-	s.logger.Debug(ctx, "validating_package_directory", "path", s.packageDir, "force", opts.Force)
-	if err := validatePackageDir(ctx, s.fs, s.packageDir, opts.Force); err != nil {
-		s.logger.Error(ctx, "package_directory_validation_failed", "error", err)
+// CloneWithResult reports the checkout even when subsequent selection fails.
+func (c *Client) CloneWithResult(ctx context.Context, repoURL string, opts CloneOptions) (CloneResult, error) {
+	var result CloneResult
+	err := c.cloneSvc.run(ctx, repoURL, opts, &result)
+	return result, err
+}
+
+func (s *CloneService) Clone(ctx context.Context, repoURL string, opts CloneOptions) error {
+	return s.run(ctx, repoURL, opts, &CloneResult{})
+}
+
+// Use a copy because reloading repository settings is local to this invocation.
+func (s CloneService) run(ctx context.Context, repoURL string, opts CloneOptions, result *CloneResult) error {
+	if err := opts.validate(s.batch); err != nil {
 		return err
 	}
-	s.logger.Debug(ctx, "package_directory_validated")
-
-	// Resolve authentication
-	s.logger.Debug(ctx, "resolving_authentication", "url", repoURL)
-	auth, err := adapters.ResolveAuth(ctx, repoURL)
-	if err != nil {
-		s.logger.Error(ctx, "authentication_resolution_failed", "error", err)
-		return ErrAuthFailed{Cause: err}
+	if err := s.checkout(ctx, repoURL, opts); err != nil {
+		return err
 	}
-	s.logger.Debug(ctx, "authentication_resolved", "method", getAuthMethodName(auth))
-
-	// In dry-run mode, report what would happen and return early.
-	// No filesystem changes should occur.
-	if s.dryRun {
-		s.logger.Info(ctx, "dry_run_clone", "url", repoURL, "destination", s.packageDir)
-		fmt.Fprintf(os.Stderr, "Would clone %s to %s\n", repoURL, s.packageDir)
+	if s.dryRun && !opts.Resume {
 		return nil
 	}
-
-	s.logger.Info(ctx, "cloning_repository", "url", repoURL, "destination", s.packageDir)
-
-	// Clone repository
-	cloneOpts := adapters.CloneOptions{
-		Auth:   auth,
-		Branch: opts.Branch,
-		Depth:  1, // Shallow clone for faster cloning
+	result.Checkout = true
+	if opts.CheckoutOnly {
+		return nil
 	}
-
-	s.logger.Debug(ctx, "initiating_git_clone", "branch", opts.Branch, "depth", 1)
-	if err := s.cloner.Clone(ctx, repoURL, s.packageDir, cloneOpts); err != nil {
-		s.logger.Error(ctx, "git_clone_failed", "error", err)
-		return ErrCloneFailed{URL: repoURL, Cause: err}
-	}
-
-	s.logger.Info(ctx, "repository_cloned_successfully", "path", s.packageDir)
-
-	// The cloned repository may carry its own dot configuration; apply its
-	// dotfile options to the install that follows.
 	if err := s.applyRepoDotfileConfig(ctx); err != nil {
 		return err
 	}
-
-	// Load bootstrap configuration if present
-	s.logger.Debug(ctx, "checking_for_bootstrap_config")
-	bootstrapConfig, hasBootstrap, err := loadBootstrapConfig(ctx, s.fs, s.packageDir)
+	cfg, hasBootstrap, err := loadBootstrapConfig(ctx, s.fs, s.packageDir)
 	if err != nil {
-		s.logger.Error(ctx, "bootstrap_config_load_failed", "error", err)
 		return err
 	}
+	return s.installSelection(ctx, repoURL, opts, cfg, hasBootstrap, result)
+}
 
-	if hasBootstrap {
-		s.logger.Info(ctx, "bootstrap_config_found", "packages", len(bootstrapConfig.Packages), "profiles", len(bootstrapConfig.Profiles))
-
-		// Machines can name a profile for this host when none was given.
-		if machineProfile := s.profileFromMachines(ctx, bootstrapConfig, opts); machineProfile != "" {
-			opts.Profile = machineProfile
-		}
-	} else {
-		s.logger.Debug(ctx, "no_bootstrap_config_found")
+func (opts CloneOptions) validate(batch bool) error {
+	switch {
+	case opts.Interactive && opts.Profile != "":
+		return errors.New("--interactive and --profile cannot be used together")
+	case opts.Interactive && batch:
+		return errors.New("--interactive is unavailable in --batch, choose --profile or --checkout-only")
+	case opts.CheckoutOnly && (opts.Profile != "" || opts.Interactive || opts.Resume):
+		return errors.New("--checkout-only cannot be combined with --profile, --interactive or --resume")
 	}
-
-	// Select packages to install
-	s.logger.Info(ctx, "selecting_packages", "has_bootstrap", hasBootstrap, "profile", opts.Profile, "interactive", opts.Interactive)
-	var packagesToInstall []string
-	if hasBootstrap {
-		packagesToInstall, err = s.selectPackagesWithBootstrap(ctx, bootstrapConfig, opts)
-	} else {
-		packagesToInstall, err = s.selectPackagesWithoutBootstrap(ctx, opts)
-	}
-	if err != nil {
-		s.logger.Error(ctx, "package_selection_failed", "error", err)
-		return err
-	}
-
-	if len(packagesToInstall) == 0 {
-		s.logger.Info(ctx, "no_packages_selected")
-		fmt.Fprintln(os.Stderr, "Warning: No packages selected for installation")
-		fmt.Fprintln(os.Stderr, "Repository cloned successfully, but no symlinks were created")
-		return nil
-	}
-
-	s.logger.Info(ctx, "packages_selected", "count", len(packagesToInstall), "packages", packagesToInstall)
-
-	// Install packages
-	s.logger.Info(ctx, "installing_packages", "count", len(packagesToInstall))
-	if err := s.manageSvc.Manage(ctx, packagesToInstall...); err != nil {
-		// ErrNoChanges means packages are already installed (e.g., stale manifest
-		// or re-clone into existing target). This is success for clone.
-		var noChanges ErrNoChanges
-		if !errors.As(err, &noChanges) {
-			s.logger.Error(ctx, "package_installation_failed", "error", err)
-			return fmt.Errorf("install packages: %w", err)
-		}
-		s.logger.Info(ctx, "packages_already_installed", "count", len(packagesToInstall))
-	} else {
-		s.logger.Info(ctx, "packages_installed_successfully", "count", len(packagesToInstall))
-	}
-
-	// Update manifest with repository information
-	s.updateRepoManifest(ctx, repoURL, opts.Branch, selectedProfileName(bootstrapConfig, opts, hasBootstrap))
-
-	s.logger.Info(ctx, "clone_complete", "packages_installed", len(packagesToInstall))
-
-	// Offer to persist package directory to config
-	if err := s.offerToPersistPackageDirectory(ctx, s.packageDir); err != nil {
-		s.logger.Warn(ctx, "failed_to_persist_package_directory", "error", err)
-	}
-
 	return nil
 }
 
-// repoDotfileConfig is the subset of a repository-level config.yaml the
-// clone install step cares about.
-type repoDotfileConfig struct {
-	Dotfile struct {
-		PackageNameMapping *bool `yaml:"package_name_mapping"`
-		Translate          *bool `yaml:"translate"`
-	} `yaml:"dotfile"`
+func (s *CloneService) checkout(ctx context.Context, repoURL string, opts CloneOptions) error {
+	if opts.Resume {
+		return adapters.CheckCheckout(s.packageDir, repoURL, opts.Branch)
+	}
+	if err := validatePackageDir(ctx, s.fs, s.packageDir, opts.Force); err != nil {
+		return err
+	}
+	if s.dryRun {
+		fmt.Fprintf(s.output, "Would clone into %s", s.packageDir)
+		if !opts.CheckoutOnly {
+			if opts.Profile != "" {
+				fmt.Fprintf(s.output, " with profile %q", opts.Profile)
+			}
+			fmt.Fprint(s.output, ". Selection cannot be verified until checkout. Use --checkout-only then --resume --dry-run to preview packages")
+		}
+		fmt.Fprintln(s.output)
+		return nil
+	}
+	auth, err := adapters.ResolveAuth(ctx, repoURL)
+	if err != nil {
+		return ErrAuthFailed{Cause: err}
+	}
+	s.logger.Debug(ctx, "authentication_resolved", "method", getAuthMethodName(auth))
+	if err := s.cloner.Clone(ctx, repoURL, s.packageDir, adapters.CloneOptions{Auth: auth, Branch: opts.Branch, Depth: 1}); err != nil {
+		return ErrCloneFailed{URL: repoURL, Cause: err}
+	}
+	return nil
 }
 
-// applyRepoDotfileConfig reads .config/dot/config.yaml from the cloned
-// repository and, when it sets dotfile options, rebuilds the manage service
-// used for the install. Absent file: no-op. Present but unparseable: loud
-// error, matching the CLI config loader's contract for repository configs.
-func (s *CloneService) applyRepoDotfileConfig(ctx context.Context) error {
-	configPath := filepath.Join(s.packageDir, ".config", "dot", "config.yaml")
-	if !s.fs.Exists(ctx, configPath) {
-		return nil
+func (s *CloneService) installSelection(ctx context.Context, repoURL string, opts CloneOptions, cfg bootstrap.Config, hasBootstrap bool, result *CloneResult) error {
+	var err error
+	source := "automatic"
+	switch {
+	case opts.Profile != "":
+		if !hasBootstrap {
+			return ErrProfileNotFound{Profile: opts.Profile}
+		}
+		source = "--profile"
+	case opts.Interactive:
+		source = "interactive"
+	default:
+		if profile := s.profileFromMachines(ctx, cfg, opts); profile != "" {
+			opts.Profile = profile
+			source = "machines"
+		} else if cfg.Defaults.Profile != "" {
+			source = "defaults.profile"
+		} else if !s.batch && terminal.IsInteractive() {
+			source = "interactive"
+		}
 	}
-
-	data, err := s.fs.ReadFile(ctx, configPath)
+	var packages []string
+	if hasBootstrap {
+		packages, err = s.selectPackagesWithBootstrap(ctx, cfg, opts)
+	} else {
+		packages, err = s.selectPackagesWithoutBootstrap(ctx, opts)
+	}
 	if err != nil {
-		return fmt.Errorf("read repository config %s: %w", configPath, err)
+		return err
 	}
-
-	var cfg repoDotfileConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return fmt.Errorf("parse repository config %s: %w", configPath, err)
+	result.Profile = selectedProfileName(cfg, opts, hasBootstrap)
+	if err := s.describeSelection(ctx, cfg, packages, source, result.Profile); err != nil {
+		return err
 	}
-
-	if cfg.Dotfile.PackageNameMapping == nil && cfg.Dotfile.Translate == nil {
+	policies, err := s.packagePolicies(cfg, packages, opts.AllowOverwrite)
+	if err != nil {
+		return err
+	}
+	if len(packages) == 0 {
 		return nil
 	}
-	if s.rebuildManageSvc == nil {
-		s.logger.Warn(ctx, "repo_config_found_but_reload_unsupported", "path", configPath)
+	return s.install(ctx, repoURL, opts, packages, policies, result)
+}
+
+func (s *CloneService) install(ctx context.Context, repoURL string, opts CloneOptions, packages []string, policies map[string]planner.ResolutionPolicy, result *CloneResult) error {
+	manage := *s.manageSvc
+	manage.managePipe = manage.managePipe.WithBootstrap(policies, s.prefix)
+	plan, err := manage.install(ctx, false, packages)
+	var unchanged ErrNoChanges
+	if err != nil && !errors.As(err, &unchanged) {
+		return fmt.Errorf("install packages: %w", err)
+	}
+	for _, warning := range plan.Metadata.Warnings {
+		fmt.Fprintln(s.output, warning.Message)
+	}
+	if s.dryRun {
+		for _, op := range plan.Operations {
+			fmt.Fprintf(s.output, "Would %s\n", op)
+		}
 		return nil
 	}
+	for _, pkg := range packages {
+		if len(plan.SkippedLinksForPackage(pkg)) > 0 || slices.ContainsFunc(plan.OperationsForPackage(pkg), func(op Operation) bool { return op.Kind() == OpKindLinkCreate }) {
+			result.Installed++
+		}
+	}
+	if result.Installed > 0 {
+		s.updateRepoManifest(ctx, repoURL, opts.Branch, result.Profile)
+	}
+	return nil
+}
 
-	s.manageSvc = s.rebuildManageSvc(cfg.Dotfile.PackageNameMapping, cfg.Dotfile.Translate)
-	s.logger.Info(ctx, "repo_config_applied",
-		"path", configPath,
-		"package_name_mapping", cfg.Dotfile.PackageNameMapping,
-		"translate", cfg.Dotfile.Translate)
+func (s *CloneService) describeSelection(ctx context.Context, cfg bootstrap.Config, packages []string, source, profile string) error {
+	show := !s.quiet || s.dryRun
+	if show {
+		fmt.Fprintf(s.output, "Selection: %s", source)
+		if profile != "" {
+			fmt.Fprintf(s.output, " %q", profile)
+		}
+		fmt.Fprintln(s.output)
+		entries, err := s.fs.ReadDir(ctx, s.packageDir)
+		if err != nil {
+			return err
+		}
+		var skipped []string
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() && !strings.HasPrefix(name, ".") && !slices.Contains(packages, name) {
+				skipped = append(skipped, name)
+			}
+		}
+		for _, pkg := range cfg.Packages {
+			if !slices.Contains(packages, pkg.Name) && !slices.Contains(skipped, pkg.Name) {
+				skipped = append(skipped, pkg.Name)
+			}
+		}
+		if len(skipped) > 0 {
+			fmt.Fprintf(s.output, "Excluded (selection, platform or discovery): %s\n", strings.Join(skipped, ", "))
+		}
+	}
+	return nil
+}
+
+func (s *CloneService) packagePolicies(cfg bootstrap.Config, packages []string, allowOverwrite bool) (map[string]planner.ResolutionPolicy, error) {
+	overrides := make(map[string]string)
+	for _, spec := range cfg.Packages {
+		if spec.ConflictPolicy != "" {
+			overrides[spec.Name] = spec.ConflictPolicy
+		}
+	}
+	policies := make(map[string]planner.ResolutionPolicy, len(packages))
+	for _, pkg := range packages {
+		policy := cfg.Defaults.ConflictPolicy
+		if value := overrides[pkg]; value != "" {
+			policy = value
+		}
+		if policy == "" {
+			policy = s.defaultPolicy.String()
+		}
+		if !s.quiet || s.dryRun {
+			fmt.Fprintf(s.output, "  %s (on_conflict=%s)\n", pkg, policy)
+		}
+		switch policy {
+		case "fail":
+			policies[pkg] = planner.PolicyFail
+		case "backup":
+			policies[pkg] = planner.PolicyBackup
+		case "skip":
+			policies[pkg] = planner.PolicySkip
+		case "overwrite":
+			if !allowOverwrite && !s.dryRun {
+				return nil, fmt.Errorf("package %q requests overwrite. Review the preview and pass --allow-overwrite to replace local files", pkg)
+			}
+			policies[pkg] = planner.PolicyOverwrite
+		default:
+			return nil, fmt.Errorf("unsupported conflict policy %q", policy)
+		}
+	}
+	return policies, nil
+}
+
+// Only layout settings from the new checkout apply to this installation.
+// A remote repository cannot change the chosen target or backup directory.
+func (s *CloneService) applyRepoDotfileConfig(ctx context.Context) error {
+	var path string
+	for _, ext := range []string{"yaml", "yml", "json", "toml"} {
+		candidate := filepath.Join(s.packageDir, ".config", "dot", "config."+ext)
+		if !s.fs.Exists(ctx, candidate) {
+			continue
+		}
+		if path != "" {
+			return fmt.Errorf("multiple configuration files: %s and %s", path, candidate)
+		}
+		path = candidate
+	}
+	if path == "" {
+		return nil
+	}
+	data, err := s.fs.ReadFile(ctx, path)
+	if err != nil {
+		return fmt.Errorf("read repository config %s: %w", path, err)
+	}
+	settings, err := config.ReadCloneLayout(path, data)
+	if err != nil {
+		return fmt.Errorf("parse repository config %s: %w", path, err)
+	}
+	s.prefix = settings.Prefix
+	if s.rebuildManageSvc != nil {
+		s.manageSvc = s.rebuildManageSvc(settings.Mapping, settings.Translate)
+		if settings.Mode != "" {
+			s.manageSvc.executor = s.manageSvc.executor.WithRelativeLinks(settings.Mode == "relative")
+		}
+	}
 	return nil
 }
 
@@ -295,7 +391,9 @@ func (s *CloneService) profileFromMachines(ctx context.Context, config bootstrap
 	}
 
 	s.logger.Info(ctx, "machine_profile_resolved", "hostname", hostname, "host_pattern", rule.Host, "profile", rule.Profile)
-	fmt.Fprintf(os.Stderr, "Host %s matches machines entry %q, using profile %q\n", hostname, rule.Host, rule.Profile)
+	if !s.quiet {
+		fmt.Fprintf(s.output, "Host %s matches machines entry %q, using profile %q\n", hostname, rule.Host, rule.Profile)
+	}
 
 	return rule.Profile
 }
@@ -340,7 +438,7 @@ func (s *CloneService) selectPackagesWithBootstrap(ctx context.Context, config b
 	// Show warning if any were skipped
 	if len(skipped) > 0 {
 		s.logger.Warn(ctx, "skipped_reserved_packages", "packages", skipped)
-		fmt.Fprintf(os.Stderr,
+		fmt.Fprintf(s.output,
 			"\nWarning: Skipped %d reserved package(s): %s\n"+
 				"Dot cannot manage its own configuration and state files.\n\n",
 			len(skipped), strings.Join(skipped, ", "))
@@ -381,7 +479,7 @@ func (s *CloneService) selectPackagesWithBootstrap(ctx context.Context, config b
 	}
 
 	// If terminal is interactive (and no default profile), prompt user
-	if terminal.IsInteractive() {
+	if !s.batch && terminal.IsInteractive() {
 		s.logger.Info(ctx, "terminal_interactive_detected", "prompting_user", true)
 		return s.selector.Select(ctx, allPackages)
 	}
@@ -408,7 +506,7 @@ func (s *CloneService) selectPackagesWithoutBootstrap(ctx context.Context, opts 
 	}
 
 	// If interactive flag or terminal is interactive, prompt user
-	if opts.Interactive || terminal.IsInteractive() {
+	if opts.Interactive || (!s.batch && terminal.IsInteractive()) {
 		s.logger.Info(ctx, "interactive_selection", "available_packages", len(packages))
 		return s.selector.Select(ctx, packages)
 	}
@@ -515,17 +613,12 @@ func discoverPackages(ctx context.Context, fs FS, packageDir string) ([]string, 
 	packages := make([]string, 0)
 	for _, entry := range entries {
 		// Only include directories, skip files and hidden directories
-		if entry.IsDir() && !isHiddenFile(entry.Name()) {
+		if entry.IsDir() && scanner.IsPackageDirectory(entry.Name()) {
 			packages = append(packages, entry.Name())
 		}
 	}
 
 	return packages, nil
-}
-
-// isHiddenFile checks if a filename is hidden (starts with dot).
-func isHiddenFile(name string) bool {
-	return len(name) > 0 && name[0] == '.'
 }
 
 // extractPackageNames extracts package names from package specs.
@@ -685,69 +778,4 @@ func (s *CloneService) updateRepoManifest(ctx context.Context, repoURL, branchOp
 	} else {
 		s.logger.Debug(ctx, "manifest_updated_with_repository_info")
 	}
-}
-
-// offerToPersistPackageDirectory asks the user if they want to save the package directory to config.
-func (s *CloneService) offerToPersistPackageDirectory(ctx context.Context, packageDir string) error {
-	configPath := filepath.Join(config.GetConfigPath("dot"), "config.yaml")
-
-	// Check if already set in config
-	loader := config.NewLoader("dot", configPath)
-	cfg, err := loader.LoadWithEnv()
-	if err == nil && cfg != nil && cfg.Directories.Package != "" {
-		existingAbs, _ := filepath.Abs(cfg.Directories.Package)
-		newAbs, _ := filepath.Abs(packageDir)
-		if existingAbs == newAbs {
-			return nil // Already set correctly
-		}
-	}
-
-	// Ask user for confirmation
-	if !terminal.IsInteractive() {
-		return nil // Skip in non-interactive mode
-	}
-
-	fmt.Printf("\nSave package directory to config?\n")
-	fmt.Printf("  Location: %s\n", packageDir)
-	fmt.Printf("  Config:   %s\n\n", configPath)
-	fmt.Printf("This will make dot automatically use this directory. [Y/n] ")
-
-	var response string
-	fmt.Scanln(&response)
-	response = strings.ToLower(strings.TrimSpace(response))
-
-	if response != "" && response != "y" && response != "yes" {
-		fmt.Println("Skipped. Use --dir flag or DOT_PACKAGE_DIR environment variable.")
-		return nil
-	}
-
-	return persistPackageDirectory(packageDir, configPath)
-}
-
-// persistPackageDirectory saves the package directory to the config file.
-func persistPackageDirectory(packageDir, configPath string) error {
-	// Load or create config
-	loader := config.NewLoader("dot", configPath)
-	cfg, err := loader.LoadWithEnv()
-	if err != nil || cfg == nil {
-		cfg = config.DefaultExtended()
-	}
-
-	// Update package directory
-	cfg.Directories.Package = packageDir
-
-	// Ensure config directory exists
-	configDir := filepath.Dir(configPath)
-	if err := os.MkdirAll(configDir, 0755); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
-	}
-
-	// Save config
-	writer := config.NewWriter(configPath)
-	opts := config.WriteOptions{
-		Format:          "yaml",
-		IncludeComments: true,
-		Indent:          2,
-	}
-	return writer.Write(cfg, opts)
 }

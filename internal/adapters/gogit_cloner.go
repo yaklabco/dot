@@ -118,3 +118,27 @@ func convertAuthMethod(auth AuthMethod) (transport.AuthMethod, error) {
 		return nil, fmt.Errorf("unsupported authentication method: %T", auth)
 	}
 }
+
+// CheckCheckout verifies the existing worktree without fetching or changing
+// local edits. A branch is required even when the caller didn't name one.
+func CheckCheckout(path, url, branch string) error {
+	repo, err := git.PlainOpen(path)
+	if err != nil {
+		return fmt.Errorf("no Git checkout at %s: %w", path, err)
+	}
+	if _, err := repo.Worktree(); err != nil {
+		return fmt.Errorf("no worktree at %s: %w", path, err)
+	}
+	origin, err := repo.Remote("origin")
+	if err != nil || len(origin.Config().URLs) == 0 || origin.Config().URLs[0] != url {
+		return fmt.Errorf("origin in %s does not match the requested repository", path)
+	}
+	head, err := repo.Head()
+	if err != nil || !head.Name().IsBranch() {
+		return fmt.Errorf("switch to a local branch in %s before resuming", path)
+	}
+	if branch != "" && head.Name().Short() != branch {
+		return fmt.Errorf("checkout is on branch %q, requested %q", head.Name().Short(), branch)
+	}
+	return nil
+}

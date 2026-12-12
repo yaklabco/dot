@@ -2,25 +2,24 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"fmt"
+	"io"
+	"maps"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/yaklabco/dot/internal/cli/output"
 	"github.com/yaklabco/dot/internal/cli/render"
-	"github.com/yaklabco/dot/internal/cli/renderer"
 	"github.com/yaklabco/dot/internal/cli/terminal"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
 // newUnmanageCommand creates the unmanage command.
 func newUnmanageCommand() *cobra.Command {
-	var purge bool
+	var purge, forget bool
 	var noRestore bool
 	var cleanup bool
 	var all bool
@@ -38,7 +37,7 @@ their original locations. Managed packages only have their symlinks removed.
 Cleanup mode removes orphaned packages from the manifest without modifying 
 the filesystem - useful when packages no longer exist.
 
-Use --all to remove all managed packages at once. This requires confirmation
+Use --all to remove all managed packages. Both --purge and --all require confirmation
 unless --yes or --force is specified.`,
 		Example: `  # Remove package and restore adopted files
   dot unmanage ssh
@@ -71,7 +70,8 @@ unless --yes or --force is specified.`,
 			return nil
 		}),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUnmanage(cmd, args, purge, noRestore, cleanup, all, yes)
+			opts := dot.UnmanageOptions{Purge: purge, Restore: !noRestore && !purge && !cleanup && !forget, Cleanup: cleanup, Forget: forget}
+			return runUnmanage(cmd, args, opts, all, yes)
 		},
 		ValidArgsFunction: packageCompletion(true), // Complete with installed packages
 	}
@@ -79,6 +79,8 @@ unless --yes or --force is specified.`,
 	cmd.Flags().BoolVar(&purge, "purge", false, "Delete package directory instead of restoring files")
 	cmd.Flags().BoolVar(&noRestore, "no-restore", false, "Don't restore adopted files (leave in package directory)")
 	cmd.Flags().BoolVar(&cleanup, "cleanup", false, "Remove orphaned manifest entries (packages with missing links/directories)")
+	cmd.Flags().BoolVar(&forget, "forget", false, "Forget ownership in the manifest without changing any files or links")
+	cmd.MarkFlagsMutuallyExclusive("cleanup", "purge", "no-restore", "forget")
 	cmd.Flags().BoolVar(&all, "all", false, "Remove all managed packages")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip confirmation prompt")
 	cmd.Flags().BoolVar(&yes, "force", false, "Skip confirmation prompt (alias for --yes)")
@@ -86,169 +88,173 @@ unless --yes or --force is specified.`,
 	return cmd
 }
 
-// runUnmanage handles the unmanage command execution.
-func runUnmanage(cmd *cobra.Command, args []string, purge, noRestore, cleanup, all, yes bool) error {
+func runUnmanage(cmd *cobra.Command, args []string, opts dot.UnmanageOptions, all, yes bool) error {
 	cfg, err := buildConfigWithCmd(cmd)
 	if err != nil {
 		return err
 	}
-
 	client, err := dot.NewClient(cfg)
 	if err != nil {
 		return err
 	}
-
 	ctx := cmd.Context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	// Build options
-	opts := dot.UnmanageOptions{
-		Purge:   purge,
-		Restore: !noRestore && !purge, // Default is true unless --no-restore or --purge
-		Cleanup: cleanup,
-	}
-
-	// Handle --all flag
 	if all {
-		return runUnmanageAll(cmd, cfg, client, ctx, opts, yes)
-	}
-
-	packages := args
-
-	// If dry-run mode, render the plan instead of executing
-	if cfg.DryRun {
-		plan, err := client.PlanUnmanage(ctx, packages...)
-		if err != nil {
+		args, err = installedPackageNames(cmd, cfg, client)
+		if err != nil || len(args) == 0 {
 			return err
 		}
-
-		tableStyle := ""
-		configPath := getConfigFilePath()
-		if extCfg, _ := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath); extCfg != nil {
-			tableStyle = extCfg.Output.TableStyle
-		}
-		rend, err := renderer.NewRenderer("text", shouldUseColor(), tableStyle)
-		if err != nil {
+	}
+	if cfg.DryRun || (all || opts.Purge) && !yes {
+		proceed, err := previewRemoval(cmd, cfg, client, args, opts, all)
+		if !proceed || err != nil {
 			return err
 		}
-
-		return rend.RenderPlan(os.Stdout, plan)
 	}
-
-	// Execute unmanage with options
-	if err := client.UnmanageWithOptions(ctx, opts, packages...); err != nil {
+	plan, err := client.UnmanageWithResult(ctx, opts, args...)
+	if err != nil {
 		return err
 	}
+	if !cfg.Quiet && !cfg.Batch {
+		renderRemoval(cmd.OutOrStdout(), plan, opts, false, cfg.Verbosity > 0)
+	}
+	return nil
+}
 
-	{
-		// Determine colorization from global flag
-		colorize := shouldUseColor()
-		formatter := output.NewFormatter(cmd.OutOrStdout(), colorize)
-		colorizer := render.NewColorizer(colorize)
+func installedPackageNames(cmd *cobra.Command, cfg dot.Config, client *dot.Client) ([]string, error) {
+	list, err := client.List(cmd.Context())
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(list))
+	for _, info := range list {
+		names = append(names, info.Name)
+	}
+	if len(names) == 0 && !cfg.Quiet {
+		fmt.Fprintln(cmd.OutOrStdout(), "No packages to unmanage")
+	}
+	return names, nil
+}
 
-		if cleanup {
-			if len(packages) > 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s Cleaned up %d %s from manifest\n",
-					colorizer.Success("✓"),
-					len(packages),
-					pluralize(len(packages), "orphaned package", "orphaned packages"))
-			} else {
-				fmt.Fprintln(cmd.OutOrStdout(), "No orphaned packages found in manifest")
+func previewRemoval(cmd *cobra.Command, cfg dot.Config, client *dot.Client, args []string, opts dot.UnmanageOptions, all bool) (bool, error) {
+	ctx := cmd.Context()
+	plan, err := client.PlanUnmanageWithOptions(ctx, opts, args...)
+	if err != nil {
+		return false, err
+	}
+	if !cfg.Quiet || !cfg.DryRun {
+		renderRemoval(cmd.OutOrStdout(), plan, opts, true, !all || cfg.Verbosity > 0)
+	}
+	if cfg.DryRun || len(plan.Metadata.ChangedPackages) == 0 {
+		return false, nil
+	}
+	if cfg.Batch || !isTerminal(cmd) {
+		return false, fmt.Errorf("confirmation requires a terminal. Review --dry-run and pass --yes to confirm")
+	}
+	prompt := "Proceed with unmanaging all selected packages?"
+	if opts.Purge {
+		prompt = "Permanently delete the listed package sources?"
+	}
+	if !confirmAction(cmd, prompt) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), "Operation cancelled")
+		return false, nil
+	}
+	return true, nil
+}
+
+func renderRemoval(w io.Writer, plan dot.Plan, opts dot.UnmanageOptions, preview, details bool) {
+	meta := plan.Metadata
+	verb := "Unmanaged"
+	if opts.Cleanup || opts.Forget {
+		verb = "Removed from manifest"
+	}
+	if preview {
+		verb = "Would unmanage"
+		if opts.Cleanup || opts.Forget {
+			verb = "Would remove from manifest"
+		}
+	}
+	fmt.Fprintln(w, verb, formatCount(len(meta.ChangedPackages), "package", "packages"))
+	actions := groupRemovals(plan)
+	for _, action := range slices.Sorted(maps.Keys(actions)) {
+		renderRemovalAction(w, action, actions[action], preview, details)
+	}
+	if n := len(meta.SkippedPackages); n > 0 {
+		fmt.Fprintln(w, "Skipped", formatCount(n, "healthy package", "healthy packages"), formatLinkList(meta.SkippedPackages))
+	}
+	if preview && !details && len(plan.Operations) > 0 {
+		fmt.Fprintln(w, "Use --verbose for all paths.")
+	}
+	for _, path := range meta.RetainedBackups {
+		fmt.Fprintln(w, "Retained backup", path)
+	}
+}
+
+func groupRemovals(plan dot.Plan) map[string]map[string][]string {
+	actions := make(map[string]map[string][]string)
+	add := func(action, pkg, path string) {
+		if actions[action] == nil {
+			actions[action] = make(map[string][]string)
+		}
+		actions[action][pkg] = append(actions[action][pkg], path)
+	}
+	for _, pkg := range plan.Metadata.ChangedPackages {
+		ops := plan.OperationsForPackage(pkg)
+		if len(ops) == 0 {
+			add("Forget ownership", pkg, "")
+		}
+		for _, op := range ops {
+			switch typed := op.(type) {
+			case dot.LinkDelete:
+				add("Unlink", pkg, typed.Target.String())
+			case dot.FileBackup:
+				add("Restore", pkg, typed.Source.String()+" -> "+typed.Backup.String())
+			case dot.DirCopy:
+				add("Restore", pkg, typed.Source.String()+" -> "+typed.Dest.String())
+			case dot.DirRemoveAll:
+				add("Delete source", pkg, typed.Path.String())
 			}
-		} else if purge {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s Unmanaged and purged %d %s\n",
-				colorizer.Success("✓"),
-				len(packages),
-				pluralize(len(packages), "package", "packages"))
-		} else if opts.Restore {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s Unmanaged and restored %d %s\n",
-				colorizer.Success("✓"),
-				len(packages),
-				pluralize(len(packages), "package", "packages"))
-		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s Unmanaged %d %s\n",
-				colorizer.Success("✓"),
-				len(packages),
-				pluralize(len(packages), "package", "packages"))
 		}
-		formatter.BlankLine()
 	}
-
-	return nil
+	return actions
 }
 
-// runUnmanageAll handles the unmanage --all command execution with confirmation.
-func runUnmanageAll(cmd *cobra.Command, cfg dot.Config, client *dot.Client, ctx context.Context, opts dot.UnmanageOptions, skipConfirm bool) error {
-	// Get flags from context for passing to helper functions.
-	// Fall back to package-level cliFlags if context doesn't have flags (e.g., in tests).
-	flags := CLIFlagsFromContext(ctx)
-	if flags == nil {
-		flags = getPackageLevelCLIFlags()
+func renderRemovalAction(w io.Writer, action string, names map[string][]string, preview, details bool) {
+	count := 0
+	for _, paths := range names {
+		count += len(paths)
 	}
-
-	// Get current status to show what will be removed
-	status, err := client.Status(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get status: %w", err)
+	singular, plural := "path", "paths"
+	if action == "Unlink" {
+		singular, plural = "link", "links"
 	}
-
-	packageCount := len(status.Packages)
-	if packageCount == 0 {
-		fmt.Println("No packages to unmanage")
-		return nil
+	if action == "Forget ownership" {
+		singular, plural = "package", "packages"
 	}
-
-	// Show detailed summary in dry-run mode or when confirming
-	if cfg.DryRun || !skipConfirm {
-		displayUnmanageAllSummary(status.Packages, opts, cfg.PackageDir, flags)
+	label := action
+	if !preview {
+		label = map[string]string{"Delete source": "Purged", "Restore": "Restored", "Unlink": "Unlinked", "Forget ownership": "Forgot ownership"}[action]
 	}
-
-	// Request confirmation unless --yes/--force/--dry-run
-	if !skipConfirm && !cfg.DryRun {
-		if !isTerminal(cmd) {
-			return fmt.Errorf("stdin is not a terminal; use --yes to confirm")
+	fmt.Fprintln(w, getOperationColor(action)(label), formatCount(count, singular, plural))
+	if !preview && !details {
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		paths := names[name]
+		slices.Sort(paths)
+		if action == "Forget ownership" {
+			fmt.Fprintln(w, " ", name)
+			continue
 		}
-		if !confirmAction(cmd, "Proceed with unmanaging all packages?") {
-			fmt.Println("Operation cancelled")
-			return nil
+		fmt.Fprintf(w, "  %s  %s\n", name, formatCount(len(paths), singular, plural))
+		if details || action == "Delete source" {
+			for _, path := range paths {
+				fmt.Fprintln(w, "   ", path)
+			}
 		}
 	}
-
-	// Execute unmanage all (unless dry-run already handled by client)
-	count, err := client.UnmanageAll(ctx, opts)
-	if err != nil {
-		return err
-	}
-
-	// Report results
-	reportUnmanageAllResults(count, opts, cfg.DryRun, flags)
-	return nil
-}
-
-// displayUnmanageAllSummary shows what will be unmanaged.
-func displayUnmanageAllSummary(packages []dot.PackageInfo, opts dot.UnmanageOptions, packageDir string, flags *CLIFlags) {
-	colorize := shouldUseColorWithFlags(flags)
-	c := render.NewColorizer(colorize)
-
-	fmt.Printf("This will unmanage %s:\n", c.Accent(fmt.Sprintf("%d package(s)", len(packages))))
-	for _, pkg := range packages {
-		operation := getUnmanageOperation(pkg, opts)
-		operationColor := getOperationColorWithFlags(operation, flags)
-		// Format: package (operation, N links: link1, link2, ... | pkg-dir)
-		linkList := formatLinkList(pkg.Links)
-		pkgPath := filepath.Join(packageDir, pkg.Name)
-		fmt.Printf("  %s %s %s %s %s %s\n",
-			c.Dim("•"),
-			c.Bold(pkg.Name),
-			c.Dim("("),
-			operationColor(operation),
-			c.Dim(fmt.Sprintf("%d links:", len(pkg.Links))),
-			c.Dim(linkList+" | "+pkgPath+")"),
-		)
-	}
-	fmt.Println()
 }
 
 // getOperationColor returns the appropriate color function for an operation.
@@ -262,9 +268,9 @@ func getOperationColorWithFlags(operation string, flags *CLIFlags) func(string) 
 	c := render.NewColorizer(colorize)
 
 	switch operation {
-	case "purge":
+	case "purge", "Delete source", "Purged":
 		return c.Error
-	case "restore":
+	case "restore", "Restore", "Restored":
 		return c.Info
 	default:
 		return c.Accent
@@ -282,51 +288,6 @@ func formatLinkList(links []string) string {
 	return strings.Join(links[:3], ", ") + fmt.Sprintf("... (%d more)", len(links)-3)
 }
 
-// getUnmanageOperation determines the operation type for a package.
-func getUnmanageOperation(pkg dot.PackageInfo, opts dot.UnmanageOptions) string {
-	if opts.Purge {
-		return "purge"
-	}
-	if opts.Restore && pkg.Source == "adopted" {
-		return "restore"
-	}
-	return "remove"
-}
-
-// reportUnmanageAllResults displays the final results.
-func reportUnmanageAllResults(count int, opts dot.UnmanageOptions, dryRun bool, flags *CLIFlags) {
-	colorize := shouldUseColorWithFlags(flags)
-	colorizer := render.NewColorizer(colorize)
-
-	packageText := fmt.Sprintf("%d %s", count, pluralize(count, "package", "packages"))
-
-	if dryRun {
-		operation := "unmanage"
-		if opts.Purge {
-			operation = "unmanage and purge"
-		} else if opts.Restore {
-			operation = "unmanage and restore"
-		}
-		fmt.Printf("%s %s %s\n",
-			colorizer.Dim("Would"),
-			operation,
-			colorizer.Accent(packageText),
-		)
-	} else {
-		operation := "Unmanaged"
-		if opts.Purge {
-			operation = "Unmanaged and purged"
-		} else if opts.Restore {
-			operation = "Unmanaged and restored"
-		}
-		fmt.Printf("%s %s %s\n",
-			colorizer.Success("✓"),
-			operation,
-			packageText,
-		)
-	}
-}
-
 // isTerminal checks if the command's input stream is a terminal.
 func isTerminal(cmd *cobra.Command) bool {
 	in := cmd.InOrStdin()
@@ -338,8 +299,10 @@ func isTerminal(cmd *cobra.Command) bool {
 
 // confirmAction prompts the user for confirmation using the command's input stream.
 func confirmAction(cmd *cobra.Command, prompt string) bool {
-	fmt.Printf("%s [y/N]: ", prompt)
-	reader := bufio.NewReader(cmd.InOrStdin())
+	fmt.Fprintf(cmd.OutOrStdout(), "%s [y/N] ", prompt)
+	input, cleanup := terminal.InterruptibleInput(cmd.Context(), cmd.InOrStdin())
+	defer cleanup()
+	reader := bufio.NewReader(input)
 	response, err := reader.ReadString('\n')
 	if err != nil {
 		return false

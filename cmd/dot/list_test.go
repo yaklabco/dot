@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -85,7 +89,7 @@ func TestRenderCleanList(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			renderCleanList(&buf, tt.packages, tt.packageDir, false)
+			renderCleanList(&buf, tt.packages, tt.packageDir, false, false)
 			// Note: Actual output will have color codes, so we test structure not exact match
 			output := buf.String()
 			if len(tt.packages) > 0 {
@@ -131,7 +135,7 @@ func TestRenderCleanList_HealthStatistics(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			renderCleanList(&buf, tt.packages, "/test", false)
+			renderCleanList(&buf, tt.packages, "/test", false, false)
 			output := buf.String()
 
 			if tt.expectedUnhealthy == 0 {
@@ -173,5 +177,24 @@ func TestFormatTimeAgo(t *testing.T) {
 			result := formatTimeAgo(tt.time)
 			assert.Equal(t, tt.expected, result)
 		})
+	}
+}
+
+func TestListFitsConfiguredWidth(t *testing.T) {
+	s := newSyncSandbox(t)
+	name := strings.Repeat("世界", 13)
+	require.NoError(t, os.Mkdir(filepath.Join(s.packageDir, name), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(s.packageDir, name, "main"), []byte("ok"), 0600))
+	manageInSandbox(t, name, "dot-vim")
+	t.Setenv("DOT_OUTPUT_WIDTH", "44")
+	for _, format := range []string{"text", "table"} {
+		out, _, err := workflowCLI(t, "", "--dir", s.packageDir, "--target", s.targetDir, "list", "--show-target", "--format", format, "--color", "always")
+		require.NoError(t, err)
+		assert.Equal(t, 13, strings.Count(out, "世"))
+		for _, line := range strings.Split(out, "\n") {
+			if ansi.StringWidth(line) > 44 {
+				t.Errorf("%s too wide at %d cells: %s", format, ansi.StringWidth(line), line)
+			}
+		}
 	}
 }

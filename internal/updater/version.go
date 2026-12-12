@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,11 @@ import (
 	"time"
 
 	"github.com/yaklabco/dot/internal/config"
+)
+
+var (
+	ErrNoRelease          = errors.New("no suitable release found")
+	ErrDevelopmentVersion = errors.New("parse current version")
 )
 
 // GitHubRelease represents a GitHub release from the API.
@@ -171,7 +177,7 @@ func (vc *VersionChecker) GetLatestVersion(includePrerelease bool) (*GitHubRelea
 		return &release, nil
 	}
 
-	return nil, fmt.Errorf("no suitable release found")
+	return nil, ErrNoRelease
 }
 
 // ParseVersion parses a version string into a Version struct.
@@ -258,7 +264,7 @@ func (v *Version) String() string {
 func (vc *VersionChecker) CheckForUpdate(currentVersion string, includePrerelease bool) (newVersion *GitHubRelease, hasUpdate bool, err error) {
 	current, err := ParseVersion(currentVersion)
 	if err != nil {
-		return nil, false, fmt.Errorf("parse current version: %w", err)
+		return nil, false, fmt.Errorf("%w: %w", ErrDevelopmentVersion, err)
 	}
 
 	latest, err := vc.GetLatestVersion(includePrerelease)

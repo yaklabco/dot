@@ -1,2 +1,3 @@
 ✓ Adopted .vimrc into vim
+Restore this package with dot unmanage vim --dir <TMPDIR> --target <TMPDIR>
 

@@ -1,19 +1,21 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
 	"github.com/yaklabco/dot/internal/cli/render"
+	"github.com/yaklabco/dot/internal/cli/terminal"
+	"github.com/yaklabco/dot/internal/config"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -21,6 +23,7 @@ import (
 func newConfigCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "config",
+		Args:    argsWithUsage(cobra.NoArgs),
 		Aliases: []string{"cfg"},
 		Short:   "Manage dot configuration",
 		Long: `View and modify dot configuration settings.
@@ -28,11 +31,13 @@ func newConfigCommand() *cobra.Command {
 Configuration is loaded from multiple sources in order of precedence:
   1. Command-line flags (highest)
   2. Environment variables (DOT_* prefix)
-  3. Configuration file (~/.config/dot/config.yaml)
-  4. Built-in defaults (lowest)
+  3. Repository .config/dot/config.yaml, .yml, .json or .toml
+  4. User configuration in the XDG config directory or DOT_CONFIG
+  5. Built-in defaults (lowest)
 
-The config command allows viewing current settings, modifying configuration
-files, and managing configuration across sources.`,
+Use --scope repo to edit repository settings. Use config list --file-only
+to see just the selected file. Unsupported settings are marked in the text
+listing. Directory folding is deprecated and has no effect.`,
 		Example: `  # Show current configuration
   dot config list
 
@@ -50,6 +55,7 @@ files, and managing configuration across sources.`,
 		RunE: runConfigList,
 	}
 
+	cmd.PersistentFlags().String("scope", "user", "Select the file to edit or inspect (user, repo)")
 	cmd.AddCommand(
 		newConfigInitCommand(),
 		newConfigGetCommand(),
@@ -58,6 +64,12 @@ files, and managing configuration across sources.`,
 		newConfigPathCommand(),
 		newConfigUpgradeCommand(),
 	)
+	for _, sub := range cmd.Commands() {
+		if sub.Name() == "get" || sub.Name() == "list" {
+			sub.Flags().Bool("file-only", false, "Show the selected file without defaults or overrides")
+			sub.Flags().Bool("show-origin", false, "Include the winning source of each resolved value")
+		}
+	}
 
 	return cmd
 }
@@ -69,14 +81,31 @@ func runConfigList(cmd *cobra.Command, args []string) error {
 
 // getConfigFilePath returns the configuration file path for the app.
 func getConfigFilePath() string {
-	// Check for explicit config file path
 	if path := os.Getenv("DOT_CONFIG"); path != "" {
 		return path
 	}
+	path, _ := discoverSettings(dot.GetConfigPath("dot"))
+	return path
+}
 
-	// Use XDG config directory with default filename
-	configDir := dot.GetConfigPath("dot")
-	return filepath.Join(configDir, "config.yaml")
+func discoverSettings(dir string) (string, error) {
+	var matches []string
+	for _, ext := range []string{"yaml", "yml", "json", "toml"} {
+		path := filepath.Join(dir, "config."+ext)
+		if _, err := os.Stat(path); err == nil {
+			matches = append(matches, path)
+		} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return filepath.Join(dir, "config.yaml"), nil
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("multiple configuration files in %s: %s. Select a user file with DOT_CONFIG or keep one file", dir, strings.Join(matches, ", "))
+	}
 }
 
 // newConfigInitCommand creates the init subcommand.
@@ -86,6 +115,7 @@ func newConfigInitCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "init",
+		Args:  argsWithUsage(cobra.NoArgs),
 		Short: "Create initial configuration file",
 		Long: `Create a new configuration file with default values.
 
@@ -102,7 +132,7 @@ Use --force to overwrite existing configuration.`,
   # Create in JSON format
   dot config init --format json`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigInit(force, format)
+			return runConfigInit(cmd, force, format)
 		},
 	}
 
@@ -114,57 +144,47 @@ Use --force to overwrite existing configuration.`,
 }
 
 // runConfigInit handles the init subcommand.
-func runConfigInit(force bool, format string) error {
-	configPath := getConfigFilePath()
-
-	// If format was not explicitly specified (still default "yaml"),
-	// detect format from configPath extension
-	if format == "yaml" {
-		ext := filepath.Ext(configPath)
-		if ext != "" {
-			// Normalize extension
-			ext = strings.TrimPrefix(ext, ".")
-			if ext == "yml" {
-				ext = "yaml"
-			}
-			// Use detected format if recognized
-			if ext == "json" || ext == "toml" {
-				format = ext
-			}
-		}
-	} else {
-		// Format explicitly specified - adjust path extension
-		dir := filepath.Dir(configPath)
-		base := filepath.Base(configPath)
-		// Strip existing extension and add new one
-		ext := filepath.Ext(base)
-		if ext != "" {
-			base = base[:len(base)-len(ext)]
-		}
-		configPath = filepath.Join(dir, base+"."+format)
+func runConfigInit(cmd *cobra.Command, force bool, format string) error {
+	resolved, err := commandSettings(cmd)
+	if err != nil {
+		return err
 	}
-
-	// Check if exists
-	if _, err := os.Stat(configPath); err == nil && !force {
-		return fmt.Errorf("config file already exists: %s (use --force to overwrite)", configPath)
+	path := resolved.writable
+	ext := filepath.Ext(path)
+	exists := false
+	if _, err := os.Stat(path); err == nil {
+		exists = true
+	} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+		return err
 	}
-
-	// Create writer and write default config
-	writer := dot.NewConfigWriter(configPath)
-	if err := writer.WriteDefault(dot.WriteOptions{
-		Format:          format,
-		IncludeComments: format == "yaml",
-	}); err != nil {
+	detected := config.NewWriter(path).DetectFormat()
+	if !changed(cmd, "format") {
+		format = detected
+	}
+	switch format {
+	case "yaml", "json", "toml":
+	default:
+		return fmt.Errorf("invalid --format %q, use yaml, json or toml", format)
+	}
+	if detected != format {
+		if exists || path == os.Getenv("DOT_CONFIG") {
+			return fmt.Errorf("--format %s conflicts with %s. Choose a matching file with DOT_CONFIG", format, path)
+		}
+		path = strings.TrimSuffix(path, ext) + "." + format
+	}
+	if exists && !force {
+		return fmt.Errorf("config file already exists: %s (use --force to overwrite)", path)
+	}
+	if resolved.cfg.Operations.DryRun {
+		fmt.Fprintf(cmd.OutOrStdout(), "Would write default %s configuration to %s\n", format, path)
+		return nil
+	}
+	if err := dot.NewConfigWriter(path).WriteDefault(dot.WriteOptions{Format: format}); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
-
-	fmt.Printf("Configuration file created: %s\n", configPath)
-	if editor := os.Getenv("EDITOR"); editor != "" {
-		fmt.Printf("Edit with: %s %s\n", editor, configPath)
-	} else {
-		fmt.Printf("Edit with your preferred editor\n")
+	if !mutationQuiet(cmd) {
+		fmt.Fprintf(cmd.OutOrStdout(), "Configuration file created: %s\n", path)
 	}
-
 	return nil
 }
 
@@ -184,7 +204,7 @@ For example: directories.package, logging.level`,
   dot config get logging.level`,
 		Args: argsWithUsage(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigGet(args[0])
+			return runConfigGet(cmd, args[0])
 		},
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			// Only complete the first argument (key)
@@ -198,99 +218,18 @@ For example: directories.package, logging.level`,
 	return cmd
 }
 
-// runConfigGet handles the get subcommand.
-func runConfigGet(key string) error {
-	configPath := getConfigFilePath()
-
-	// Repository config takes precedence, matching every other command.
-	cfg, err := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath)
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-
-	value, err := getConfigValue(cfg, key)
-	if err != nil {
-		return err
-	}
-
-	fmt.Println(value)
-	return nil
-}
-
 // getValidConfigKeys returns all valid configuration keys for completion.
-func getValidConfigKeys() []string {
-	keys := make([]string, 0, len(configGetters))
-	for key := range configGetters {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
-}
+func getValidConfigKeys() []string { return config.Keys() }
 
-// configGetters maps every gettable key to its renderer. Kept in lockstep
-// with the setters in internal/config: every key config set accepts must
-// resolve here, or a freshly set key reads back as unknown.
-var configGetters = map[string]func(cfg *dot.ExtendedConfig) string{
-	"directories.package":  func(c *dot.ExtendedConfig) string { return c.Directories.Package },
-	"directories.target":   func(c *dot.ExtendedConfig) string { return c.Directories.Target },
-	"directories.manifest": func(c *dot.ExtendedConfig) string { return c.Directories.Manifest },
-
-	"logging.level":       func(c *dot.ExtendedConfig) string { return c.Logging.Level },
-	"logging.format":      func(c *dot.ExtendedConfig) string { return c.Logging.Format },
-	"logging.destination": func(c *dot.ExtendedConfig) string { return c.Logging.Destination },
-	"logging.file":        func(c *dot.ExtendedConfig) string { return c.Logging.File },
-
-	"symlinks.mode":          func(c *dot.ExtendedConfig) string { return c.Symlinks.Mode },
-	"symlinks.folding":       func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Symlinks.Folding) },
-	"symlinks.overwrite":     func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Symlinks.Overwrite) },
-	"symlinks.backup":        func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Symlinks.Backup) },
-	"symlinks.backup_suffix": func(c *dot.ExtendedConfig) string { return c.Symlinks.BackupSuffix },
-	"symlinks.backup_dir":    func(c *dot.ExtendedConfig) string { return c.Symlinks.BackupDir },
-
-	"ignore.use_defaults": func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Ignore.UseDefaults) },
-	"ignore.patterns":     func(c *dot.ExtendedConfig) string { return strings.Join(c.Ignore.Patterns, ",") },
-	"ignore.overrides":    func(c *dot.ExtendedConfig) string { return strings.Join(c.Ignore.Overrides, ",") },
-
-	"dotfile.translate": func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Dotfile.Translate) },
-	"dotfile.prefix":    func(c *dot.ExtendedConfig) string { return c.Dotfile.Prefix },
-	"dotfile.package_name_mapping": func(c *dot.ExtendedConfig) string {
-		return strconv.FormatBool(c.Dotfile.PackageNameMapping)
-	},
-
-	"output.format":    func(c *dot.ExtendedConfig) string { return c.Output.Format },
-	"output.color":     func(c *dot.ExtendedConfig) string { return c.Output.Color },
-	"output.progress":  func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Output.Progress) },
-	"output.verbosity": func(c *dot.ExtendedConfig) string { return strconv.Itoa(c.Output.Verbosity) },
-	"output.width":     func(c *dot.ExtendedConfig) string { return strconv.Itoa(c.Output.Width) },
-
-	"operations.dry_run":      func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Operations.DryRun) },
-	"operations.atomic":       func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Operations.Atomic) },
-	"operations.max_parallel": func(c *dot.ExtendedConfig) string { return strconv.Itoa(c.Operations.MaxParallel) },
-
-	"packages.sort_by":        func(c *dot.ExtendedConfig) string { return c.Packages.SortBy },
-	"packages.auto_discover":  func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Packages.AutoDiscover) },
-	"packages.validate_names": func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Packages.ValidateNames) },
-
-	"doctor.auto_fix":       func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Doctor.AutoFix) },
-	"doctor.check_manifest": func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Doctor.CheckManifest) },
-	"doctor.check_broken_links": func(c *dot.ExtendedConfig) string {
-		return strconv.FormatBool(c.Doctor.CheckBrokenLinks)
-	},
-	"doctor.check_orphaned": func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Doctor.CheckOrphaned) },
-	"doctor.check_permissions": func(c *dot.ExtendedConfig) string {
-		return strconv.FormatBool(c.Doctor.CheckPermissions)
-	},
-
-	"experimental.parallel":  func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Experimental.Parallel) },
-	"experimental.profiling": func(c *dot.ExtendedConfig) string { return strconv.FormatBool(c.Experimental.Profiling) },
-}
-
-// getConfigValue retrieves a value from config by key path.
 func getConfigValue(cfg *dot.ExtendedConfig, key string) (string, error) {
-	if getter, ok := configGetters[key]; ok {
-		return getter(cfg), nil
+	value, err := cfg.Value(key)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("unknown config key: %s", key)
+	if items, ok := value.([]string); ok {
+		return strings.Join(items, ","), nil
+	}
+	return fmt.Sprint(value), nil
 }
 
 // newConfigSetCommand creates the set subcommand.
@@ -312,14 +251,16 @@ Values are automatically type-converted based on the field.`,
   dot config set symlinks.mode absolute`,
 		Args: argsWithUsage(cobra.ExactArgs(2)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigSet(args[0], args[1])
+			return runConfigSet(cmd, args[0], args[1])
 		},
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			// Only complete the first argument (key)
 			if len(args) == 0 {
 				return getValidConfigKeys(), cobra.ShellCompDirectiveNoFileComp
 			}
-			// Don't complete the second argument (value)
+			if len(args) == 1 {
+				return config.Choices(args[0]), cobra.ShellCompDirectiveNoFileComp
+			}
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		},
 	}
@@ -328,17 +269,35 @@ Values are automatically type-converted based on the field.`,
 }
 
 // runConfigSet handles the set subcommand.
-func runConfigSet(key, value string) error {
-	configPath := getConfigFilePath()
-
-	writer := dot.NewConfigWriter(configPath)
+func runConfigSet(cmd *cobra.Command, key, value string) error {
+	resolved, err := commandSettings(cmd)
+	if err != nil {
+		return err
+	}
+	path := resolved.writable
+	writer := config.NewWriter(path)
+	if resolved.cfg.Operations.DryRun {
+		if err := writer.ValidateUpdate(key, value); err != nil {
+			return err
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Would set %s to %q in %s\n", key, value, path)
+		return nil
+	}
 	if err := writer.Update(key, value); err != nil {
 		return fmt.Errorf("update config: %w", err)
 	}
-
-	fmt.Printf("Updated configuration: %s\n", configPath)
-	fmt.Printf("  %s: %s\n", key, value)
-
+	origin := resolved.source[key]
+	if key == "directories.package" && path == resolved.repo && path != resolved.user {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Warning: directories.package in the repository cannot redirect its own root. Set it with --scope user.")
+	} else if origin != "" && origin != path && origin != resolved.user && origin != "current directory (default)" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s still overrides %s in %s. Check config get %s --show-origin.\n", origin, key, path, key)
+	}
+	if note := config.SettingNote(key); note != "" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s is %s.\n", key, note)
+	}
+	if !mutationQuiet(cmd) {
+		fmt.Fprintf(cmd.OutOrStdout(), "Updated configuration: %s\n  %s: %s\n", path, key, value)
+	}
 	return nil
 }
 
@@ -348,6 +307,7 @@ func newConfigListCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:     "list",
+		Args:    argsWithUsage(cobra.NoArgs),
 		Aliases: []string{"show", "ls"},
 		Short:   "List all configuration settings",
 		Long: `Display all configuration settings with their current values.
@@ -364,167 +324,6 @@ Shows the final merged configuration from all sources.`,
 	cmd.Flags().StringVarP(&format, "format", "f", "text", "Output format (text, json, yaml)")
 
 	return cmd
-}
-
-// runConfigListCmd handles the list subcommand.
-func runConfigListCmd(cmd *cobra.Command, args []string) error {
-	configPath := getConfigFilePath()
-
-	// Repository config takes precedence, matching every other command.
-	cfg, err := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath)
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-
-	// Check format flag
-	format, _ := cmd.Flags().GetString("format")
-	if format == "" {
-		format = "text"
-	}
-
-	switch format {
-	case "json":
-		data, err := json.MarshalIndent(cfg, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshal config: %w", err)
-		}
-		fmt.Fprintln(cmd.OutOrStdout(), string(data))
-		return nil
-
-	case "yaml":
-		data, err := yaml.Marshal(cfg)
-		if err != nil {
-			return fmt.Errorf("marshal config: %w", err)
-		}
-		fmt.Fprint(cmd.OutOrStdout(), string(data))
-		return nil
-	}
-
-	// Default text/table format
-	colorize := shouldUseColor()
-	c := render.NewColorizer(colorize)
-
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "%s\n\n", c.Dim("Configuration from: "+configPath))
-
-	// Create table for each section
-	sections := []struct {
-		name   string
-		render func(*bytes.Buffer, *dot.ExtendedConfig, *render.Colorizer)
-	}{
-		{"Directories", renderDirectoriesSection},
-		{"Logging", renderLoggingSection},
-		{"Symlinks", renderSymlinksSection},
-		{"Ignore", renderIgnoreSection},
-		{"Dotfile", renderDotfileSection},
-		{"Output", renderOutputSection},
-		{"Operations", renderOperationsSection},
-		{"Packages", renderPackagesSection},
-		{"Doctor", renderDoctorSection},
-		{"Experimental", renderExperimentalSection},
-	}
-
-	for i, section := range sections {
-		if i > 0 {
-			buf.WriteString("\n")
-		}
-		section.render(&buf, cfg, c)
-	}
-
-	// Output directly (pagination will be added in future commit)
-	fmt.Fprint(cmd.OutOrStdout(), buf.String())
-	return nil
-}
-
-// renderDirectoriesSection renders the directories configuration table.
-func renderDirectoriesSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Directories"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("package:"), cfg.Directories.Package)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("target:"), cfg.Directories.Target)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("manifest:"), cfg.Directories.Manifest)
-}
-
-// renderLoggingSection renders the logging configuration.
-func renderLoggingSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Logging"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("level:"), cfg.Logging.Level)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("format:"), cfg.Logging.Format)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("destination:"), cfg.Logging.Destination)
-	if cfg.Logging.File != "" {
-		fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("file:"), cfg.Logging.File)
-	}
-}
-
-// renderSymlinksSection renders the symlinks configuration.
-func renderSymlinksSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Symlinks"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("mode:"), cfg.Symlinks.Mode)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("folding:"), formatBool(cfg.Symlinks.Folding, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("overwrite:"), formatBool(cfg.Symlinks.Overwrite, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("backup:"), formatBool(cfg.Symlinks.Backup, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("backup_suffix:"), cfg.Symlinks.BackupSuffix)
-	if cfg.Symlinks.BackupDir != "" {
-		fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("backup_dir:"), cfg.Symlinks.BackupDir)
-	}
-}
-
-// renderIgnoreSection renders the ignore configuration section.
-func renderIgnoreSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Ignore"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("use_defaults:"), formatBool(cfg.Ignore.UseDefaults, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("patterns:"), formatSlice(cfg.Ignore.Patterns, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("overrides:"), formatSlice(cfg.Ignore.Overrides, c))
-}
-
-// renderDotfileSection renders the dotfile configuration section.
-func renderDotfileSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Dotfile"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("translate:"), formatBool(cfg.Dotfile.Translate, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("prefix:"), cfg.Dotfile.Prefix)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("package_name_mapping:"), formatBool(cfg.Dotfile.PackageNameMapping, c))
-}
-
-// renderOutputSection renders the output configuration section.
-func renderOutputSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Output"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("format:"), cfg.Output.Format)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("color:"), cfg.Output.Color)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("progress:"), formatBool(cfg.Output.Progress, c))
-	fmt.Fprintf(buf, "  %-20s %d\n", c.Dim("verbosity:"), cfg.Output.Verbosity)
-	fmt.Fprintf(buf, "  %-20s %d\n", c.Dim("width:"), cfg.Output.Width)
-}
-
-// renderOperationsSection renders the operations configuration section.
-func renderOperationsSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Operations"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("dry_run:"), formatBool(cfg.Operations.DryRun, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("atomic:"), formatBool(cfg.Operations.Atomic, c))
-	fmt.Fprintf(buf, "  %-20s %d\n", c.Dim("max_parallel:"), cfg.Operations.MaxParallel)
-}
-
-// renderPackagesSection renders the packages configuration section.
-func renderPackagesSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Packages"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("sort_by:"), cfg.Packages.SortBy)
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("auto_discover:"), formatBool(cfg.Packages.AutoDiscover, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("validate_names:"), formatBool(cfg.Packages.ValidateNames, c))
-}
-
-// renderDoctorSection renders the doctor configuration section.
-func renderDoctorSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Doctor"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("auto_fix:"), formatBool(cfg.Doctor.AutoFix, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("check_manifest:"), formatBool(cfg.Doctor.CheckManifest, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("check_broken_links:"), formatBool(cfg.Doctor.CheckBrokenLinks, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("check_orphaned:"), formatBool(cfg.Doctor.CheckOrphaned, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("check_permissions:"), formatBool(cfg.Doctor.CheckPermissions, c))
-}
-
-// renderExperimentalSection renders the experimental configuration section.
-func renderExperimentalSection(buf *bytes.Buffer, cfg *dot.ExtendedConfig, c *render.Colorizer) {
-	fmt.Fprintf(buf, "%s\n", c.Bold("Experimental"))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("parallel:"), formatBool(cfg.Experimental.Parallel, c))
-	fmt.Fprintf(buf, "  %-20s %s\n", c.Dim("profiling:"), formatBool(cfg.Experimental.Profiling, c))
 }
 
 // formatBool formats a boolean value for display.
@@ -550,42 +349,17 @@ func formatSlice(s []string, c *render.Colorizer) string {
 func newConfigPathCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "path",
+		Args:  argsWithUsage(cobra.NoArgs),
 		Short: "Show configuration file path",
 		Long:  `Display the path to the configuration file.`,
 		Example: `  # Show config path
   dot config path`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigPath()
+			return runConfigPath(cmd)
 		},
 	}
 
 	return cmd
-}
-
-// runConfigPath handles the path subcommand.
-func runConfigPath() error {
-	configPath := getConfigFilePath()
-
-	exists := "✗ (not created)"
-	if _, err := os.Stat(configPath); err == nil {
-		exists = "✓"
-	}
-
-	fmt.Printf("Configuration file: %s %s\n", configPath, exists)
-
-	// Show XDG directories
-	fmt.Println("\nXDG directories:")
-	if xdgConfig := os.Getenv("XDG_CONFIG_HOME"); xdgConfig != "" {
-		fmt.Printf("  XDG_CONFIG_HOME: %s\n", xdgConfig)
-	}
-	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
-		fmt.Printf("  XDG_DATA_HOME: %s\n", xdgData)
-	}
-	if xdgState := os.Getenv("XDG_STATE_HOME"); xdgState != "" {
-		fmt.Printf("  XDG_STATE_HOME: %s\n", xdgState)
-	}
-
-	return nil
 }
 
 // newConfigUpgradeCommand creates the upgrade subcommand.
@@ -595,6 +369,7 @@ func newConfigUpgradeCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "upgrade",
+		Args:  argsWithUsage(cobra.NoArgs),
 		Short: "Upgrade configuration to latest format",
 		Long: `Upgrade configuration file to latest format.
 
@@ -629,44 +404,169 @@ backups are automatically retained.`,
 
 // runConfigUpgrade handles the upgrade subcommand.
 func runConfigUpgrade(cmd *cobra.Command, force bool) error {
-	configPath := getConfigFilePath()
-
-	// Check if config exists
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		return fmt.Errorf("config file does not exist: %s\nRun 'dot config init' to create one", configPath)
+	resolved, err := commandSettings(cmd)
+	if err != nil {
+		return err
 	}
-
-	// Show warning and get confirmation unless --force
+	path := resolved.writable
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return fmt.Errorf("config file does not exist: %s\nRun 'dot config init' to create one", path)
+	} else if err != nil {
+		return err
+	}
+	if resolved.cfg.Operations.DryRun {
+		fmt.Fprintf(cmd.OutOrStdout(), "Would back up and upgrade %s, add defaults and migrate ignore overrides.\n", path)
+		return nil
+	}
 	if !force {
-		fmt.Println("This will upgrade your configuration file to the latest format.")
-		fmt.Println("A backup will be created before making any changes.")
-		fmt.Printf("\nConfig file: %s\n", configPath)
-		fmt.Print("\nContinue? [y/N] ")
-
-		var response string
-		if _, err := fmt.Scanln(&response); err != nil {
-			return fmt.Errorf("failed to read response: %w", err)
+		if flags := CLIFlagsFromContext(cmd.Context()); flags != nil && flags.batch {
+			return fmt.Errorf("config upgrade requires --yes in batch mode")
 		}
-
-		response = strings.ToLower(strings.TrimSpace(response))
-		if response != "y" && response != "yes" {
-			fmt.Println("Upgrade cancelled.")
+		fmt.Fprintf(cmd.ErrOrStderr(), "Back up and upgrade %s? Comments and unrecognized settings may be removed. [y/N] ", path)
+		var response string
+		input, cleanup := terminal.InterruptibleInput(cmd.Context(), cmd.InOrStdin())
+		defer cleanup()
+		if _, err := fmt.Fscanln(input, &response); err != nil {
+			return fmt.Errorf("read response: %w", err)
+		}
+		if !strings.EqualFold(response, "y") && !strings.EqualFold(response, "yes") {
 			return nil
 		}
 	}
-
-	// Perform upgrade
-	backupPath, err := dot.UpgradeConfig(configPath, force)
+	backup, err := dot.UpgradeConfig(path, force)
 	if err != nil {
 		return fmt.Errorf("upgrade failed: %w", err)
 	}
+	if !mutationQuiet(cmd) {
+		fmt.Fprintf(cmd.OutOrStdout(), "Configuration upgraded: %s\nBackup saved to: %s\n", path, backup)
+	}
+	return nil
+}
 
-	// Success message
-	fmt.Println("\n✓ Configuration upgraded successfully!")
-	fmt.Printf("  Backup saved to: %s\n", backupPath)
-	fmt.Printf("  Config file: %s\n", configPath)
-	fmt.Println("\nYour customizations have been preserved and new fields have been added.")
-	fmt.Println("Deprecated fields have been automatically migrated.")
+func (s *settings) origin(key string) string {
+	if origin := s.source[key]; origin != "" {
+		return origin
+	}
+	return "default"
+}
 
+func (s *settings) describe(out io.Writer) {
+	fmt.Fprintln(out, "Active settings: built-in defaults")
+	for _, path := range []string{s.user, s.repo} {
+		if _, err := os.Stat(path); err == nil {
+			fmt.Fprintf(out, "  %s\n", path)
+		}
+	}
+	fmt.Fprintf(out, "Writable file: %s\n", s.writable)
+}
+
+func runConfigPath(cmd *cobra.Command) error {
+	s, err := commandSettings(cmd)
+	if err != nil {
+		return err
+	}
+	s.describe(cmd.OutOrStdout())
+	fmt.Fprintln(cmd.OutOrStdout(), "Use DOT_CONFIG to select the user file or --scope repo to edit repository settings.")
+	return nil
+}
+
+func runConfigGet(cmd *cobra.Command, key string) error {
+	s, err := commandSettings(cmd)
+	if err != nil {
+		return err
+	}
+	value, err := getConfigValue(s.cfg, key)
+	if err != nil {
+		return err
+	}
+	origin := s.origin(key)
+	if fileOnly, _ := cmd.Flags().GetBool("file-only"); fileOnly {
+		doc, err := config.FileValues(s.writable)
+		if err != nil {
+			return err
+		}
+		section, field, _ := strings.Cut(key, ".")
+		values, _ := doc[section].(map[string]any)
+		raw, ok := values[field]
+		if !ok {
+			return fmt.Errorf("%s is unset in %s", key, s.writable)
+		}
+		value, origin = fmt.Sprint(raw), s.writable
+		if items, ok := raw.([]any); ok {
+			parts := make([]string, len(items))
+			for i, item := range items {
+				parts[i] = fmt.Sprint(item)
+			}
+			value = strings.Join(parts, ",")
+		}
+	}
+	if show, _ := cmd.Flags().GetBool("show-origin"); show {
+		value += "\t" + origin
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), value)
+	return nil
+}
+
+func runConfigListCmd(cmd *cobra.Command, args []string) error {
+	s, err := commandSettings(cmd)
+	if err != nil {
+		return err
+	}
+	var data any = s.cfg
+	fileOnly, _ := cmd.Flags().GetBool("file-only")
+	if fileOnly {
+		data, err = config.FileValues(s.writable)
+		if err != nil {
+			return err
+		}
+	}
+	format, _ := cmd.Flags().GetString("format")
+	out := cmd.OutOrStdout()
+	switch format {
+	case "json", "yaml":
+		if show, _ := cmd.Flags().GetBool("show-origin"); show && !fileOnly {
+			origins := make(map[string]string)
+			for _, key := range config.Keys() {
+				origins[key] = s.origin(key)
+			}
+			data = map[string]any{"values": data, "sources": origins}
+		}
+		if format == "json" {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(data)
+		}
+		return yaml.NewEncoder(out).Encode(data)
+	case "", "text":
+		if fileOnly {
+			return yaml.NewEncoder(out).Encode(data)
+		}
+	default:
+		return fmt.Errorf("invalid --format %q, use text, json or yaml", format)
+	}
+	return s.listText(out)
+}
+
+func (s *settings) listText(out io.Writer) error {
+	s.describe(out)
+	c := render.NewColorizer(shouldUseColor())
+	for _, key := range config.Keys() {
+		raw, err := s.cfg.Value(key)
+		if err != nil {
+			return err
+		}
+		value := fmt.Sprint(raw)
+		switch v := raw.(type) {
+		case bool:
+			value = formatBool(v, c)
+		case []string:
+			value = formatSlice(v, c)
+		}
+		origin := s.origin(key)
+		if note := config.SettingNote(key); note != "" {
+			origin += ", " + note
+		}
+		fmt.Fprintf(out, "%-32s %s  %s\n", key, value, c.Dim("["+origin+"]"))
+	}
 	return nil
 }

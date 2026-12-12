@@ -2,6 +2,7 @@ package planner
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/yaklabco/dot/internal/domain"
 )
@@ -241,10 +242,18 @@ type CurrentState struct {
 // detectLinkCreateConflicts checks for conflicts when creating a symlink
 func detectLinkCreateConflicts(op domain.LinkCreate, current CurrentState) ResolutionOutcome {
 	targetKey := op.Target.String()
+	if _, exists := current.Dirs[targetKey]; exists {
+		path := domain.NewFilePath(targetKey).Unwrap()
+		return applyFailPolicy(NewConflict(ConflictFileExpected, path, "Directory exists where a symlink is required"))
+	}
 
 	// Check if symlink already exists and points to the correct location
 	if link, exists := current.Links[targetKey]; exists {
-		if link.Target == op.Source.String() {
+		dest := link.Target
+		if !filepath.IsAbs(dest) {
+			dest = filepath.Join(filepath.Dir(targetKey), dest)
+		}
+		if filepath.Clean(dest) == op.Source.String() {
 			// Link already correct: no operation needed, but the link is part of
 			// the desired state and must still be recorded in the manifest.
 			return ResolutionOutcome{
@@ -315,6 +324,9 @@ func detectLinkCreateConflicts(op domain.LinkCreate, current CurrentState) Resol
 // detectDirCreateConflicts checks for conflicts when creating a directory
 func detectDirCreateConflicts(op domain.DirCreate, current CurrentState) ResolutionOutcome {
 	pathKey := op.Path.String()
+	if link, exists := current.Links[pathKey]; exists {
+		return applyFailPolicy(NewConflict(ConflictDirExpected, op.Path, fmt.Sprintf("Symlink to %q blocks the directory", link.Target)))
+	}
 
 	// Check if directory already exists
 	if _, exists := current.Dirs[pathKey]; exists {
@@ -397,6 +409,9 @@ func resolveLinkCreate(
 	switch conflict.Type {
 	case ConflictFileExists:
 		policy = policies.OnFileExists
+		if override, ok := policies.TargetFiles[op.Target.String()]; ok {
+			policy = override
+		}
 	case ConflictWrongLink:
 		policy = policies.OnWrongLink
 	case ConflictPermission:

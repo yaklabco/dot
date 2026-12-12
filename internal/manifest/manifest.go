@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -27,16 +28,28 @@ const (
 	SourceAdopted PackageSource = "adopted"
 )
 
+// Member records the exact package-relative destination for a target link.
+// A linked directory may refer to the package root itself (".").
+type Member struct {
+	Path      string `json:"path"`
+	Directory bool   `json:"directory,omitempty"`
+	Symlink   bool   `json:"symlink,omitempty"`
+	Adopted   bool   `json:"adopted,omitempty"`
+}
+
 // PackageInfo contains installation metadata for a package
 type PackageInfo struct {
-	Name        string            `json:"name"`
-	InstalledAt time.Time         `json:"installed_at"`
-	LinkCount   int               `json:"link_count"`
-	Links       []string          `json:"links"`
-	Backups     map[string]string `json:"backups,omitempty"`     // target path -> backup path
-	Source      PackageSource     `json:"source,omitempty"`      // How package was installed (adopted vs managed)
-	TargetDir   string            `json:"target_dir,omitempty"`  // Target directory where symlinks are created
-	PackageDir  string            `json:"package_dir,omitempty"` // Package directory containing source files
+	Members      map[string]Member   `json:"members,omitempty"`
+	Recovered    bool                `json:"recovered,omitempty"`
+	Name         string              `json:"name"`
+	InstalledAt  time.Time           `json:"installed_at"`
+	LinkCount    int                 `json:"link_count"`
+	Links        []string            `json:"links"`
+	Backups      map[string]string   `json:"backups,omitempty"`       // target path -> backup path
+	PriorBackups map[string][]string `json:"prior_backups,omitempty"` // target path -> older copies
+	Source       PackageSource       `json:"source,omitempty"`        // How package was installed (adopted vs managed)
+	TargetDir    string              `json:"target_dir,omitempty"`    // Target directory where symlinks are created
+	PackageDir   string              `json:"package_dir,omitempty"`   // Package directory containing source files
 }
 
 // RepositoryInfo contains metadata about the cloned repository.
@@ -60,8 +73,9 @@ type RepositoryInfo struct {
 
 // DoctorState tracks ignored symlinks and patterns for doctor diagnostics.
 type DoctorState struct {
-	IgnoredLinks    map[string]IgnoredLink `json:"ignored_links,omitempty"`
-	IgnoredPatterns []string               `json:"ignored_patterns,omitempty"`
+	IgnoredTargetPatterns []string               `json:"ignored_target_patterns,omitempty"`
+	IgnoredLinks          map[string]IgnoredLink `json:"ignored_links,omitempty"`
+	IgnoredPatterns       []string               `json:"ignored_patterns,omitempty"`
 }
 
 // IgnoredLink represents a symlink that user has acknowledged and wants to ignore.
@@ -192,6 +206,13 @@ func (m *Manifest) RemoveIgnoredLink(path string) bool {
 // Adding a pattern that is already present is a no-op.
 func (m *Manifest) AddIgnoredPattern(pattern string) {
 	m.EnsureDoctorState()
+	if target, ok := strings.CutPrefix(pattern, "target:"); ok {
+		if !slices.Contains(m.Doctor.IgnoredTargetPatterns, target) {
+			m.Doctor.IgnoredTargetPatterns = append(m.Doctor.IgnoredTargetPatterns, target)
+			m.UpdatedAt = time.Now()
+		}
+		return
+	}
 	if slices.Contains(m.Doctor.IgnoredPatterns, pattern) {
 		return
 	}
@@ -204,6 +225,15 @@ func (m *Manifest) AddIgnoredPattern(pattern string) {
 func (m *Manifest) RemoveIgnoredPattern(pattern string) bool {
 	if m.Doctor == nil {
 		return false
+	}
+	if target, ok := strings.CutPrefix(pattern, "target:"); ok {
+		idx := slices.Index(m.Doctor.IgnoredTargetPatterns, target)
+		if idx < 0 {
+			return false
+		}
+		m.Doctor.IgnoredTargetPatterns = slices.Delete(m.Doctor.IgnoredTargetPatterns, idx, idx+1)
+		m.UpdatedAt = time.Now()
+		return true
 	}
 	for i, existing := range m.Doctor.IgnoredPatterns {
 		if existing == pattern {

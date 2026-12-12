@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -11,6 +10,7 @@ import (
 	"github.com/yaklabco/dot/internal/cli/adopt"
 	"github.com/yaklabco/dot/internal/cli/output"
 	"github.com/yaklabco/dot/internal/cli/render"
+	"github.com/yaklabco/dot/internal/cli/shellquote"
 	"github.com/yaklabco/dot/internal/cli/terminal"
 	"github.com/yaklabco/dot/pkg/dot"
 )
@@ -26,18 +26,21 @@ func newAdoptCommand() *cobra.Command {
 		Short: "Move existing files into package then link",
 		Long: `Move existing files into a package and create symlinks.
 
-Interactive Mode (no arguments):
-  dot adopt                  # Discover and select dotfiles interactively
+With no arguments, dot discovers files and suggests editable names.
+For example, the interactive picker suggests "vim" for .vimrc.
 
-Traditional Mode:
+A single path uses its basename. A leading dot becomes "dot-".
+  dot adopt .vimrc            # Package dot-vimrc, file dot-vimrc/dot-vimrc
+  dot unmanage dot-vimrc      # Restore .vimrc
 
-Single File (auto-naming):
-  dot adopt .ssh              # Creates package "ssh"
-  dot adopt .vimrc            # Creates package "vimrc"
+The names dot, .dot and dot-config are reserved. A single .config or
+dot-config path uses config-files. A single .dot or dot path uses dot-files.
 
-Multiple Files (explicit package):
-  dot adopt ssh .ssh .ssh/config
-  dot adopt vim .vimrc .vim
+With multiple arguments, the first is the package name.
+  dot adopt vim .vimrc        # Package vim, file vim/dot-vimrc
+  dot adopt bash .bashrc .bash_profile
+
+Use --dry-run to preview moves and symlinks. In --batch mode supply paths.
 
 Path Resolution:
   ./file or ../file  → Resolved from current directory
@@ -80,6 +83,9 @@ For shell glob expansion, specify package name:
 
 // runAdoptCommand routes to interactive or traditional mode based on arguments.
 func runAdoptCommand(cmd *cobra.Command, args []string, scanDirs, excludeDirs []string, maxSizeStr string) error {
+	if _, err := parseSize(maxSizeStr); err != nil {
+		return fmt.Errorf("invalid --max-size %q: %w", maxSizeStr, err)
+	}
 	// No arguments → Interactive mode
 	if len(args) == 0 {
 		return runAdoptInteractive(cmd, scanDirs, excludeDirs, maxSizeStr)
@@ -97,32 +103,21 @@ func runAdoptInteractive(cmd *cobra.Command, scanDirs, excludeDirs []string, max
 		return formatError(err)
 	}
 
+	if cfg.Batch {
+		return fmt.Errorf("--batch requires a path, use dot adopt FILE or dot adopt PACKAGE FILE [FILE...]")
+	}
+
 	// Check if we're in a TTY (interactive terminal)
 	if !terminal.IsInteractive() {
 		// Silence usage on this error since it's not a usage problem
 		cmd.SilenceUsage = true
-		fmt.Fprintln(cmd.ErrOrStderr(), "Error: interactive mode requires a terminal (TTY)")
-		fmt.Fprintln(cmd.ErrOrStderr(), "")
-		fmt.Fprintln(cmd.ErrOrStderr(), "To adopt files in non-interactive mode:")
-		fmt.Fprintln(cmd.ErrOrStderr(), "  dot adopt FILE                    # Auto-name package from file")
-		fmt.Fprintln(cmd.ErrOrStderr(), "  dot adopt PACKAGE FILE [FILE...]  # Specify package name")
-		return fmt.Errorf("not a terminal")
+		return fmt.Errorf("interactive mode requires a terminal (TTY). Use dot adopt FILE or dot adopt PACKAGE FILE [FILE...]")
 	}
 
 	// Parse max size
 	maxSize, err := parseSize(maxSizeStr)
 	if err != nil {
 		return fmt.Errorf("invalid max-size: %w", err)
-	}
-
-	// Default scan directories: $HOME and $HOME/.config
-	if len(scanDirs) == 0 {
-		scanDirs = adopt.DefaultScanDirs(cfg.TargetDir)
-	}
-
-	// Default exclude directories
-	if len(excludeDirs) == 0 {
-		excludeDirs = adopt.DefaultExcludeDirs()
 	}
 
 	ctx := cmd.Context()
@@ -138,9 +133,10 @@ func runAdoptInteractive(cmd *cobra.Command, scanDirs, excludeDirs []string, max
 
 	// Build DiscoveryOptions
 	opts := adopt.DiscoveryOptions{
-		ScanDirs:    scanDirs,
-		ExcludeDirs: excludeDirs,
-		MaxFileSize: maxSize,
+		ScanDirs:       scanDirs,
+		ExcludeDirs:    excludeDirs,
+		MaxFileSize:    maxSize,
+		IgnorePatterns: cfg.IgnorePatterns,
 	}
 
 	// Discover dotfiles with progress spinner
@@ -169,7 +165,7 @@ func runAdoptInteractive(cmd *cobra.Command, scanDirs, excludeDirs []string, max
 		colorize,
 		cfg.FS,
 		configDir,
-	)
+	).WithClient(client)
 
 	groups, err := adopter.Run(ctx, candidates)
 	if err != nil {
@@ -180,30 +176,35 @@ func runAdoptInteractive(cmd *cobra.Command, scanDirs, excludeDirs []string, max
 		return nil // User cancelled or nothing selected
 	}
 
-	// Execute adoptions
+	filesByPackage := make(map[string][]string, len(groups))
+	for _, group := range groups {
+		displaySecretsWarning(cmd.ErrOrStderr(), group.Files)
+		filesByPackage[group.PackageName] = group.Files
+	}
+	if err := client.AdoptBatch(ctx, filesByPackage); err != nil {
+		return formatError(err)
+	}
+	if cfg.Quiet {
+		return nil
+	}
+
 	colorizer := render.NewColorizer(colorize)
 	formatter := output.NewFormatter(cmd.OutOrStdout(), colorize)
 
 	totalFiles := 0
 	for _, group := range groups {
-		// Check for potential secrets before adopting
-		displaySecretsWarning(cmd.ErrOrStderr(), group.Files)
-
-		if err := client.Adopt(ctx, group.Files, group.PackageName); err != nil {
-			return formatError(fmt.Errorf("adopt %s: %w", group.PackageName, err))
-		}
-
 		totalFiles += len(group.Files)
-		fmt.Fprintf(cmd.OutOrStdout(), "%s Adopted %d files into %s\n",
+		fmt.Fprintf(cmd.OutOrStdout(), "%s Adopted %s into %s\n",
 			colorizer.Success("✓"),
-			len(group.Files),
+			formatCount(len(group.Files), "file", "files"),
 			colorizer.Accent(group.PackageName))
+		printAdoptionUndo(cmd, cfg, group.PackageName)
 	}
 
 	formatter.BlankLine()
-	fmt.Fprintf(cmd.OutOrStdout(), "Total: %s files into %s packages\n",
-		colorizer.Accent(strconv.Itoa(totalFiles)),
-		colorizer.Accent(strconv.Itoa(len(groups))))
+	fmt.Fprintf(cmd.OutOrStdout(), "Total: %s into %s\n",
+		colorizer.Accent(formatCount(totalFiles, "file", "files")),
+		colorizer.Accent(formatCount(len(groups), "package", "packages")))
 
 	return nil
 }
@@ -237,7 +238,7 @@ func runAdoptTraditional(cmd *cobra.Command, args []string) error {
 		}
 		// Apply dotfile translation to package name
 		// ".ssh" → "dot-ssh", "README.md" → "README.md"
-		pkg = dot.UntranslateDotfile(pkg)
+		pkg = dot.UntranslateDotfile(adopt.AvailableName(pkg))
 	} else {
 		// Explicit mode: first arg is package name
 		pkg = args[0]
@@ -247,11 +248,15 @@ func runAdoptTraditional(cmd *cobra.Command, args []string) error {
 	// Check for potential secrets before adopting
 	displaySecretsWarning(cmd.ErrOrStderr(), files)
 
+	if cfg.DryRun {
+		return adopt.RenderPreview(ctx, cmd.OutOrStdout(), client, []adopt.AdoptGroup{{PackageName: pkg, Files: files}})
+	}
+
 	if err := client.Adopt(ctx, files, pkg); err != nil {
 		return formatError(err)
 	}
 
-	if !cfg.DryRun {
+	if !cfg.Quiet && !cfg.Batch {
 		// Determine colorization from global flag
 		colorize := shouldUseColor()
 
@@ -271,64 +276,21 @@ func runAdoptTraditional(cmd *cobra.Command, args []string) error {
 				len(files),
 				colorizer.Accent(pkg))
 		}
+		printAdoptionUndo(cmd, cfg, pkg)
 		formatter.BlankLine()
 	}
 
 	return nil
 }
 
+func printAdoptionUndo(cmd *cobra.Command, cfg dot.Config, pkg string) {
+	fmt.Fprintf(cmd.OutOrStdout(), "Restore this package with %s\n", shellquote.PackageCommand("unmanage", pkg, cfg.PackageDir, cfg.TargetDir))
+}
+
 // parseSize parses human-readable size strings into bytes.
 // Supports formats like "10M", "1.5G", "500K", "100B"
 func parseSize(s string) (int64, error) {
-	if s == "" {
-		return 0, nil
-	}
-
-	s = strings.TrimSpace(strings.ToUpper(s))
-
-	// Parse multiplier
-	multiplier := int64(1)
-	if len(s) > 0 {
-		switch s[len(s)-1] {
-		case 'K':
-			multiplier = 1024
-			s = s[:len(s)-1]
-		case 'M':
-			multiplier = 1024 * 1024
-			s = s[:len(s)-1]
-		case 'G':
-			multiplier = 1024 * 1024 * 1024
-			s = s[:len(s)-1]
-		case 'B':
-			// Optional 'B' suffix
-			if len(s) > 1 {
-				switch s[len(s)-2] {
-				case 'K':
-					multiplier = 1024
-					s = s[:len(s)-2]
-				case 'M':
-					multiplier = 1024 * 1024
-					s = s[:len(s)-2]
-				case 'G':
-					multiplier = 1024 * 1024 * 1024
-					s = s[:len(s)-2]
-				default:
-					s = s[:len(s)-1]
-				}
-			} else {
-				s = s[:len(s)-1]
-			}
-		}
-	}
-
-	// Parse number
-	var value float64
-	_, err := fmt.Sscanf(s, "%f", &value)
-	if err != nil {
-		return 0, fmt.Errorf("invalid size format: %s", s)
-	}
-
-	return int64(value * float64(multiplier)), nil
+	return parseByteSize(strings.TrimSpace(s), true)
 }
 
 // displaySecretsWarning checks files for potential secrets and displays warnings.

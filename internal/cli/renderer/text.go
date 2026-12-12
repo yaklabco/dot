@@ -17,6 +17,13 @@ type TextRenderer struct {
 	displayLimit int // Maximum number of items to display before truncation
 }
 
+func formatInstallation(pkg dot.PackageInfo) string {
+	if pkg.Recovered {
+		return "unknown (recovered)"
+	}
+	return formatDuration(pkg.InstalledAt)
+}
+
 // RenderStatus renders installation status as plain text.
 func (r *TextRenderer) RenderStatus(w io.Writer, status dot.Status) error {
 	// Show not-found messages for specifically requested packages
@@ -31,15 +38,10 @@ func (r *TextRenderer) RenderStatus(w io.Writer, status dot.Status) error {
 		return nil
 	}
 
-	// Sort packages by name for consistent output
-	sort.Slice(status.Packages, func(i, j int) bool {
-		return status.Packages[i].Name < status.Packages[j].Name
-	})
-
 	for _, pkg := range status.Packages {
 		fmt.Fprintf(w, "%s%s%s\n", r.colorText(r.scheme.Info), pkg.Name, r.resetColor())
 		fmt.Fprintf(w, "  Links: %d\n", pkg.LinkCount)
-		fmt.Fprintf(w, "  Installed: %s\n", formatDuration(pkg.InstalledAt))
+		fmt.Fprintf(w, "  Installed: %s\n", formatInstallation(pkg))
 
 		if len(pkg.Links) > 0 {
 			// Sort links for consistent output
@@ -48,14 +50,22 @@ func (r *TextRenderer) RenderStatus(w io.Writer, status dot.Status) error {
 			sort.Strings(links)
 
 			fmt.Fprintf(w, "  Files:\n")
+			issues := make(map[string]dot.Issue, len(pkg.LinkIssues))
+			for _, issue := range pkg.LinkIssues {
+				issues[issue.Path] = issue
+			}
+			hidden := 0
 			for i, link := range links {
-				// If displayLimit is 0, show all; otherwise respect the limit
-				if r.displayLimit > 0 && i >= r.displayLimit {
-					remaining := len(pkg.Links) - r.displayLimit
-					fmt.Fprintf(w, "    ... and %d more\n", remaining)
-					break
+				if issue, ok := issues[link]; ok {
+					fmt.Fprintf(w, "    %s  [%s] %s\n", link, issue.Type, issue.Message)
+				} else if r.displayLimit > 0 && i >= r.displayLimit {
+					hidden++
+				} else {
+					fmt.Fprintf(w, "    %s\n", link)
 				}
-				fmt.Fprintf(w, "    %s\n", link)
+			}
+			if hidden > 0 {
+				fmt.Fprintf(w, "    ... and %d more\n", hidden)
 			}
 		}
 		fmt.Fprintln(w)

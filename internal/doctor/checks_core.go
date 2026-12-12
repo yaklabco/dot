@@ -84,7 +84,7 @@ func (c *ManagedPackageCheck) Run(ctx context.Context) (domain.CheckResult, erro
 		managedLinks += pkgInfo.LinkCount
 		for _, linkPath := range pkgInfo.Links {
 			totalLinks++
-			healthResult := c.healthChecker.CheckLink(ctx, pkgName, linkPath, pkgInfo.PackageDir)
+			healthResult := c.healthChecker.CheckLink(ctx, pkgName, linkPath, pkgInfo.PackageDir, pkgInfo.Members[linkPath].Path)
 
 			if !healthResult.IsHealthy {
 				brokenLinks++
@@ -102,6 +102,7 @@ func (c *ManagedPackageCheck) Run(ctx context.Context) (domain.CheckResult, erro
 					Context: map[string]any{
 						"package":    pkgName,
 						"suggestion": healthResult.Suggestion,
+						"expected":   healthResult.Expected, "actual": healthResult.Actual,
 					},
 				})
 			}

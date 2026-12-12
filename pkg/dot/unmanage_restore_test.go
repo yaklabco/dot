@@ -35,17 +35,17 @@ func TestUnmanage_AdoptedPackage_Restore(t *testing.T) {
 	require.NoError(t, err)
 
 	// Adopt the file (package gets dot- prefix)
-	err = client.Adopt(ctx, []string{".config"}, "dot-config")
+	err = client.Adopt(ctx, []string{".config"}, "config-files")
 	require.NoError(t, err)
 
 	// Verify file was moved to package
-	assert.True(t, fs.Exists(ctx, packageDir+"/dot-config/dot-config"))
+	assert.True(t, fs.Exists(ctx, packageDir+"/config-files/dot-config"))
 	// Verify symlink was created
 	isLink, _ := fs.IsSymlink(ctx, targetDir+"/.config")
 	assert.True(t, isLink)
 
 	// Unmanage (should restore the file)
-	err = client.Unmanage(ctx, "dot-config")
+	err = client.Unmanage(ctx, "config-files")
 	require.NoError(t, err)
 
 	// Verify symlink was removed
@@ -62,8 +62,8 @@ func TestUnmanage_AdoptedPackage_Restore(t *testing.T) {
 	assert.Equal(t, []byte("my config"), data)
 
 	// Verify file ALSO remains in package directory (copied, not moved)
-	assert.True(t, fs.Exists(ctx, packageDir+"/dot-config/dot-config"), "File should remain in package directory")
-	data, err = fs.ReadFile(ctx, packageDir+"/dot-config/dot-config")
+	assert.True(t, fs.Exists(ctx, packageDir+"/config-files/dot-config"), "File should remain in package directory")
+	data, err = fs.ReadFile(ctx, packageDir+"/config-files/dot-config")
 	require.NoError(t, err)
 	assert.Equal(t, []byte("my config"), data, "Package file should have same content")
 }

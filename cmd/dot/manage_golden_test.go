@@ -457,7 +457,8 @@ func TestManageCommand_Verification(t *testing.T) {
 		// Verify symlink points to correct location
 		linkTarget, err := os.Readlink(symlinkPath)
 		require.NoError(t, err)
-		require.Equal(t, vimrcPath, linkTarget, "symlink should point to package file")
+		require.False(t, filepath.IsAbs(linkTarget), "the default symlink mode is relative")
+		require.Equal(t, vimrcPath, filepath.Join(filepath.Dir(symlinkPath), linkTarget), "symlink should point to package file")
 
 		// Verify content is accessible through symlink
 		content, err := os.ReadFile(symlinkPath)

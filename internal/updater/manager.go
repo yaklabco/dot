@@ -149,7 +149,7 @@ func (p *PacmanManager) IsAvailable() bool {
 }
 
 func (p *PacmanManager) UpgradeCommand() []string {
-	return []string{"sudo", "pacman", "-Syu", "--noconfirm", "dot"}
+	return []string{"sudo", "pacman", "-Syu", "dot"}
 }
 
 func (p *PacmanManager) Validate() error {

@@ -53,7 +53,16 @@ func DefaultColorScheme() ColorScheme {
 // tableStyle should be "default" (modern with borders) or "simple" (legacy plain text).
 // If empty, defaults to "default".
 func NewRenderer(format string, colorize bool, tableStyle string) (Renderer, error) {
-	width := getTerminalWidth()
+	return NewRendererWithWidth(format, colorize, tableStyle, 0)
+}
+
+// NewRendererWithWidth applies the configured width within terminal bounds.
+func NewRendererWithWidth(format string, colorize bool, tableStyle string, width int) (Renderer, error) {
+	if width <= 0 {
+		width = getTerminalWidth()
+	} else if term.IsTerminal(terminal.FdInt(os.Stdout.Fd())) {
+		width = min(width, getTerminalWidth())
+	}
 	scheme := DefaultColorScheme()
 
 	if !colorize {

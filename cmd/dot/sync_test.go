@@ -423,3 +423,124 @@ func TestNewSyncCommand_Metadata(t *testing.T) {
 	assert.NotEmpty(t, cmd.Short)
 	assert.NotNil(t, cmd.Flags().Lookup("push"))
 }
+
+func TestSyncCommandRefusesAutostashConflict(t *testing.T) {
+	s := newSyncSandbox(t)
+	manageInSandbox(t, "dot-vim")
+	s.publish(t, "dot-vim/dot-vimrc", "remote\n", "upstream edit")
+	before := gitInDir(t, s.origin, "rev-parse", "HEAD")
+	require.NoError(t, os.WriteFile(filepath.Join(s.packageDir, "dot-vim", "dot-vimrc"), []byte("local\n"), 0o600))
+
+	stdout, stderr, err := runSyncCommand(t, "--push")
+	assert.Error(t, err)
+	assert.Contains(t, stderr, "dot-vim/dot-vimrc")
+	assert.Contains(t, stderr, "git add")
+	assert.NotContains(t, stderr, "rebase --continue")
+	assert.NotContains(t, stdout, "healthy")
+	assert.Contains(t, gitInDir(t, s.packageDir, "status", "--porcelain"), "UU dot-vim/dot-vimrc")
+	assert.Equal(t, before, gitInDir(t, s.origin, "rev-parse", "HEAD"))
+}
+
+func TestSyncBlockedRefreshPreservesExistingLinks(t *testing.T) {
+	s := newSyncSandbox(t)
+	manageInSandbox(t, "dot-vim")
+	links := listLinks(t, s.targetDir)
+	require.Len(t, links, 1)
+	dest, err := os.Readlink(links[0])
+	require.NoError(t, err)
+	extra := filepath.Join(s.targetDir, ".vim", "extra")
+	require.NoError(t, os.WriteFile(extra, []byte("local"), 0600))
+	s.publish(t, "dot-vim/extra", "different", "add upstream vim settings")
+	_, _, err = runSyncCommand(t)
+	require.ErrorContains(t, err, "extra")
+	require.Equal(t, links, listLinks(t, s.targetDir))
+	got, err := os.Readlink(links[0])
+	require.NoError(t, err)
+	assert.Equal(t, dest, got)
+	content, err := os.ReadFile(extra)
+	require.NoError(t, err)
+	assert.Equal(t, "local", string(content))
+}
+
+func TestSyncCommandExplainsUnfinishedRebase(t *testing.T) {
+	s := newSyncSandbox(t)
+	s.publish(t, "dot-vim/dot-vimrc", "remote\n", "remote change")
+	path := filepath.Join(s.packageDir, "dot-vim", "dot-vimrc")
+	require.NoError(t, os.WriteFile(path, []byte("local\n"), 0o600))
+	gitInDir(t, s.packageDir, "commit", "-am", "local change")
+	_, stderr, err := runSyncCommand(t)
+	require.Error(t, err)
+	assert.Contains(t, stderr, "git rebase --continue")
+	assert.Contains(t, stderr, "git rebase --abort")
+	require.NoError(t, os.WriteFile(path, []byte("resolved\n"), 0o600))
+	gitInDir(t, s.packageDir, "add", "--", path)
+	_, stderr, err = runSyncCommand(t, "--push")
+	require.Error(t, err)
+	assert.Contains(t, stderr, "git rebase --continue")
+	assert.NotContains(t, stderr, "git pull")
+}
+
+func TestSyncCommandRetriesAheadCommit(t *testing.T) {
+	s := newSyncSandbox(t)
+	hooks := t.TempDir()
+	hook := filepath.Join(hooks, "pre-receive")
+	require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+	gitInDir(t, s.origin, "config", "core.hooksPath", hooks)
+	require.NoError(t, os.WriteFile(filepath.Join(s.packageDir, "note"), []byte("publish me"), 0o600))
+	_, _, err := runSyncCommand(t, "--push")
+	require.Error(t, err)
+	require.Empty(t, gitInDir(t, s.packageDir, "status", "--porcelain"))
+	pending := gitInDir(t, s.packageDir, "rev-parse", "HEAD")
+	require.NotEqual(t, pending, gitInDir(t, s.origin, "rev-parse", "HEAD"))
+	require.NoError(t, os.Remove(hook))
+	out, _, err := runSyncCommand(t, "--push")
+	require.NoError(t, err)
+	assert.Contains(t, out, "Pushed")
+	assert.Equal(t, pending, gitInDir(t, s.origin, "rev-parse", "HEAD"))
+}
+
+func TestSyncShowsPushScopeAndSupportsStagedOnly(t *testing.T) {
+	s := newSyncSandbox(t)
+	manageInSandbox(t, "dot-vim")
+	require.NoError(t, os.MkdirAll(filepath.Join(s.packageDir, "other notes"), 0o700))
+	for _, file := range []string{"README.md", "other notes/draft", "dot-vim/dot-vimrc"} {
+		require.NoError(t, os.WriteFile(filepath.Join(s.packageDir, file), []byte("changed"), 0o600))
+	}
+	gitInDir(t, s.packageDir, "add", "--", "dot-vim/dot-vimrc")
+	cliFlags.dryRun = true
+	out, _, err := runSyncCommand(t, "--push")
+	cliFlags.dryRun = false
+	require.NoError(t, err)
+	assert.Contains(t, out, "other notes/draft")
+	assert.Contains(t, out, "Other files: other notes")
+	assert.Contains(t, out, "Managed package: dot-vim")
+	assert.Contains(t, out, "README.md")
+	assert.Contains(t, out, "--staged")
+	out, _, err = runSyncCommand(t, "--push", "--staged")
+	require.NoError(t, err)
+	assert.Contains(t, out, "Pushed")
+	assert.NotContains(t, gitInDir(t, s.origin, "ls-tree", "-r", "--name-only", "HEAD"), "README")
+	assert.Equal(t, "changed", gitInDir(t, s.origin, "show", "HEAD:dot-vim/dot-vimrc"))
+	assert.FileExists(t, filepath.Join(s.packageDir, "other notes", "draft"))
+}
+
+func TestSyncCountsChangesAndReportsMissingPaths(t *testing.T) {
+	s := newSyncSandbox(t)
+	s.publish(t, "dot-tmux/config", "config", "install tmux")
+	gitInDir(t, s.packageDir, "pull", "--ff-only")
+	manageInSandbox(t, "dot-vim", "dot-tmux")
+	s.publish(t, "dot-vim/dot-vimrc", "updated", "change vim")
+	out, _, err := runSyncCommand(t)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Remanaged 1 package")
+	assert.Contains(t, out, "1 unchanged")
+	assert.Contains(t, out, "dot-vim")
+	s.remove(t, "dot-tmux", "remove tmux")
+	out, _, err = runSyncCommand(t, "--require-healthy")
+	require.Error(t, err)
+	assert.Contains(t, out, ".tmux/config")
+	assert.Contains(t, out, "1 skipped")
+	assert.Contains(t, out, "1 unhealthy")
+	assert.Contains(t, out, "dot unmanage --dry-run --dir "+s.packageDir+" --target "+s.targetDir+" -- dot-tmux")
+	assert.ErrorContains(t, err, "dot doctor --detailed --dir "+s.packageDir+" --target "+s.targetDir)
+}

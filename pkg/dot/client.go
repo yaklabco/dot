@@ -59,15 +59,19 @@ func NewClient(cfg Config) (*Client, error) {
 	// Add default patterns if enabled
 	if cfg.UseDefaultIgnorePatterns {
 		for _, pattern := range ignore.DefaultIgnorePatterns() {
-			if err := ignoreSet.Add(pattern); err != nil {
+			if err := ignoreSet.AddFrom(pattern, "defaults"); err != nil {
 				return nil, fmt.Errorf("add default pattern %q: %w", pattern, err)
 			}
 		}
 	}
 
 	// Add user-specified patterns
-	for _, pattern := range cfg.IgnorePatterns {
-		if err := ignoreSet.Add(pattern); err != nil {
+	for i, pattern := range cfg.IgnorePatterns {
+		source := "configuration"
+		if i >= len(cfg.IgnorePatterns)-cfg.CommandLineIgnoreCount {
+			source = "--ignore"
+		}
+		if err := ignoreSet.AddFrom(pattern, source); err != nil {
 			return nil, fmt.Errorf("add ignore pattern %q: %w", pattern, err)
 		}
 	}
@@ -77,6 +81,7 @@ func NewClient(cfg Config) (*Client, error) {
 		PerPackageIgnore: cfg.PerPackageIgnore,
 		MaxFileSize:      cfg.MaxFileSize,
 		Interactive:      cfg.InteractiveLargeFiles,
+		PromptOutput:     cfg.Stderr,
 	}
 
 	// Determine resolution policy from config
@@ -94,7 +99,12 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	// Create manage pipeline
+	var prefix string
+	if cfg.Settings != nil {
+		prefix = cfg.Settings.Dotfile.Prefix
+	}
 	managePipe := pipeline.NewManagePipeline(pipeline.ManagePipelineOpts{
+		Prefix:             prefix,
 		FS:                 cfg.FS,
 		IgnoreSet:          ignoreSet,
 		ScanConfig:         scanConfig,
@@ -106,10 +116,11 @@ func NewClient(cfg Config) (*Client, error) {
 
 	// Create executor
 	exec := executor.New(executor.Opts{
-		FS:          cfg.FS,
-		Logger:      cfg.Logger,
-		Tracer:      cfg.Tracer,
-		Concurrency: cfg.Concurrency,
+		RelativeLinks: cfg.LinkMode == LinkRelative,
+		FS:            cfg.FS,
+		Logger:        cfg.Logger,
+		Tracer:        cfg.Tracer,
+		Concurrency:   cfg.Concurrency,
 	})
 
 	// Create manifest store and service
@@ -119,6 +130,7 @@ func NewClient(cfg Config) (*Client, error) {
 	} else {
 		manifestStore = manifest.NewFSManifestStore(cfg.FS)
 	}
+	manifestStore.WithPackageDir(cfg.PackageDir)
 	manifestSvc := newManifestService(cfg.FS, cfg.Logger, manifestStore)
 
 	// Create specialized services (unmanageSvc first since manageSvc depends on it)
@@ -127,12 +139,17 @@ func NewClient(cfg Config) (*Client, error) {
 	statusSvc := newStatusService(cfg.FS, cfg.Logger, manifestSvc, cfg.TargetDir)
 	adoptSvc := newAdoptService(cfg.FS, cfg.Logger, exec, manifestSvc, cfg.PackageDir, cfg.TargetDir, cfg.DryRun)
 	doctorSvc := newDoctorServiceWithAdopt(cfg.FS, cfg.Logger, manifestSvc, adoptSvc, cfg.PackageDir, cfg.TargetDir)
+	doctorSvc.config = cfg
 
 	// Create git cloner and package selector for clone service
 	gitCloner := adapters.NewGoGitCloner()
 	packageSelector := selector.NewInteractiveSelector(cfg.GetStdin(), cfg.GetStdout())
 	// Repository info must land in the manifest every other command reads.
 	cloneSvc := newCloneService(cfg.FS, cfg.Logger, manageSvc, gitCloner, packageSelector, manifestStore, cfg.PackageDir, cfg.TargetDir, cfg.DryRun)
+	cloneSvc.output = cfg.GetStdout()
+	cloneSvc.batch = cfg.Batch
+	cloneSvc.quiet = cfg.Quiet
+	cloneSvc.defaultPolicy = fileExistsPolicy
 
 	// A cloned repository may commit its own dotfile options in
 	// .config/dot/config.yaml; the clone service rebuilds its manage service
@@ -147,6 +164,7 @@ func NewClient(cfg Config) (*Client, error) {
 			tr = translate
 		}
 		pipe := pipeline.NewManagePipeline(pipeline.ManagePipelineOpts{
+			Prefix:             prefix,
 			FS:                 cfg.FS,
 			IgnoreSet:          ignoreSet,
 			ScanConfig:         scanConfig,
@@ -159,7 +177,7 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	// Create bootstrap service
-	bootstrapSvc := newBootstrapService(cfg.FS, cfg.Logger, cfg.PackageDir, cfg.TargetDir)
+	bootstrapSvc := newBootstrapService(cfg.FS, cfg.Logger, cfg.PackageDir, cfg.TargetDir, manifestStore)
 
 	return &Client{
 		config:        cfg,
@@ -236,7 +254,7 @@ func (c *Client) Adopt(ctx context.Context, files []string, pkg string) error {
 
 // PlanAdopt computes the execution plan for adopting files.
 func (c *Client) PlanAdopt(ctx context.Context, files []string, pkg string) (Plan, error) {
-	return c.adoptSvc.PlanAdopt(ctx, files, pkg)
+	return c.PlanAdoptBatch(ctx, map[string][]string{pkg: files})
 }
 
 // === Methods from status.go ===

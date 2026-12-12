@@ -10,6 +10,8 @@ type Status struct {
 
 // PackageInfo contains metadata about an installed package.
 type PackageInfo struct {
+	Recovered   bool      `json:"recovered,omitempty" yaml:"recovered,omitempty"`
+	LinkIssues  []Issue   `json:"link_issues,omitempty" yaml:"link_issues,omitempty"`
 	Name        string    `json:"name" yaml:"name"`
 	Source      string    `json:"source" yaml:"source"`
 	InstalledAt time.Time `json:"installed_at" yaml:"installed_at"`

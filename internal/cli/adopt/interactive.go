@@ -12,11 +12,13 @@ import (
 	"io"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/yaklabco/dot/internal/cli/terminal"
 	"github.com/yaklabco/dot/internal/domain"
+	"github.com/yaklabco/dot/internal/scanner"
+	"github.com/yaklabco/dot/pkg/dot"
 )
 
 // InteractiveAdopter manages the interactive adoption workflow.
@@ -27,6 +29,8 @@ type InteractiveAdopter struct {
 	colorize   bool
 	fs         domain.FS
 	configDir  string
+	client     *dot.Client
+	scanner    *bufio.Scanner
 }
 
 // NewInteractiveAdopter creates a new interactive adopter.
@@ -38,6 +42,12 @@ func NewInteractiveAdopter(input io.Reader, output io.Writer, colorize bool, fs 
 		fs:        fs,
 		configDir: configDir,
 	}
+}
+
+// WithClient supplies the installation used to plan and preview changes.
+func (ia *InteractiveAdopter) WithClient(client *dot.Client) *InteractiveAdopter {
+	ia.client = client
+	return ia
 }
 
 // Run executes the interactive adoption workflow.
@@ -52,6 +62,10 @@ func (ia *InteractiveAdopter) Run(ctx context.Context, candidates []DotfileCandi
 
 	// Step 1: Display and select files
 	selectedIndices, err := ia.selectFiles(ctx)
+	if err == errSelectionCancelled {
+		fmt.Fprintln(ia.output, "Adoption cancelled.")
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +75,17 @@ func (ia *InteractiveAdopter) Run(ctx context.Context, candidates []DotfileCandi
 		return nil, nil
 	}
 
+	return ia.Review(ctx, candidates, selectedIndices)
+}
+
+// Review groups the selected paths, edits the package names and previews changes.
+func (ia *InteractiveAdopter) Review(ctx context.Context, candidates []DotfileCandidate, selectedIndices []int) ([]AdoptGroup, error) {
+	ia.candidates = candidates
+	// Bubble Tea needs direct access to the terminal during selection.
+	// Only wrap input for the line prompts that follow.
+	input, closeInput := terminal.InterruptibleInput(ctx, ia.input)
+	defer closeInput()
+	ia.scanner = bufio.NewScanner(input)
 	// Step 2: Group and review package names
 	groups, err := ia.organizeIntoPackages(selectedIndices)
 	if err != nil {
@@ -72,8 +97,13 @@ func (ia *InteractiveAdopter) Run(ctx context.Context, candidates []DotfileCandi
 		return nil, nil
 	}
 
-	// Step 3: Preview changes (dry-run style)
-	if !ia.confirmAdoption(groups) {
+	if err := RenderPreview(ctx, ia.output, ia.client, groups); err != nil {
+		return nil, err
+	}
+	if ia.client != nil && ia.client.Config().DryRun {
+		return nil, nil
+	}
+	if !ia.confirmAdoption() {
 		fmt.Fprintln(ia.output, "Adoption cancelled.")
 		return nil, nil
 	}
@@ -85,6 +115,7 @@ func (ia *InteractiveAdopter) Run(ctx context.Context, candidates []DotfileCandi
 func (ia *InteractiveAdopter) selectFiles(ctx context.Context) ([]int, error) {
 	// Use arrow-key selector
 	sel := NewArrowSelector(ia.input, ia.output, ia.fs, ia.configDir)
+	sel.dryRun = ia.client != nil && ia.client.Config().DryRun
 
 	// Format candidates as display strings
 	displayItems := make([]string, len(ia.candidates))
@@ -105,7 +136,7 @@ func (ia *InteractiveAdopter) selectFiles(ctx context.Context) ([]int, error) {
 	}
 
 	// Get selection using arrow-key interface
-	indices, err := sel.SelectMultiple(displayItems, ia.candidates)
+	indices, err := sel.selectMultiple(ctx, displayItems, ia.candidates)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +158,7 @@ func (ia *InteractiveAdopter) organizeIntoPackages(selections []int) ([]AdoptGro
 	fmt.Fprintln(ia.output, strings.Repeat("─", 60))
 
 	finalGroups := make([]AdoptGroup, 0, len(groups))
-	scanner := bufio.NewScanner(ia.input)
+	indices := make(map[string]int)
 
 	// Sort group names for consistent display
 	groupNames := make([]string, 0, len(groups))
@@ -139,39 +170,19 @@ func (ia *InteractiveAdopter) organizeIntoPackages(selections []int) ([]AdoptGro
 	for _, pkgName := range groupNames {
 		candidates := groups[pkgName]
 
-		fmt.Fprintf(ia.output, "\nPackage: %s (%d files)\n",
-			headerStyle.Render(pkgName), len(candidates))
+		fmt.Fprintf(ia.output, "\nPackage: %s (%s)\n",
+			headerStyle.Render(pkgName), countLabel(len(candidates), "file"))
 
 		for _, c := range candidates {
 			fmt.Fprintf(ia.output, "  • %s\n", c.RelPath)
 		}
 
-		fmt.Fprint(ia.output, promptStyle.Render("❯")+" Accept package name? [Y/n/edit]: ")
-
-		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil {
-				return nil, fmt.Errorf("read input: %w", err)
-			}
-			return nil, fmt.Errorf("unexpected end of input")
+		finalPkgName, err := ia.packageName(pkgName, promptStyle.Render("❯"))
+		if err != nil {
+			return nil, err
 		}
-
-		response := strings.TrimSpace(strings.ToLower(scanner.Text()))
-
-		finalPkgName := pkgName
-		if response == "edit" || response == "e" {
-			fmt.Fprint(ia.output, promptStyle.Render("❯")+" Enter package name: ")
-			if !scanner.Scan() {
-				if err := scanner.Err(); err != nil {
-					return nil, fmt.Errorf("read input: %w", err)
-				}
-				return nil, fmt.Errorf("unexpected end of input")
-			}
-			finalPkgName = strings.TrimSpace(scanner.Text())
-			if finalPkgName == "" {
-				finalPkgName = pkgName // Keep default if empty
-			}
-		} else if response == "n" || response == "no" {
-			continue // Skip this group
+		if finalPkgName == "" {
+			continue
 		}
 
 		// Build group
@@ -180,6 +191,11 @@ func (ia *InteractiveAdopter) organizeIntoPackages(selections []int) ([]AdoptGro
 			files[i] = c.Path
 		}
 
+		if index, exists := indices[finalPkgName]; exists {
+			finalGroups[index].Files = append(finalGroups[index].Files, files...)
+			continue
+		}
+		indices[finalPkgName] = len(finalGroups)
 		finalGroups = append(finalGroups, AdoptGroup{
 			PackageName: finalPkgName,
 			Files:       files,
@@ -190,47 +206,102 @@ func (ia *InteractiveAdopter) organizeIntoPackages(selections []int) ([]AdoptGro
 	return finalGroups, nil
 }
 
-// confirmAdoption displays preview and confirms.
-func (ia *InteractiveAdopter) confirmAdoption(groups []AdoptGroup) bool {
-	headerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("110")).Bold(true)
-	accentStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("109"))
-	warningStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("179"))
+func (ia *InteractiveAdopter) readLine() (string, error) {
+	if ia.scanner == nil {
+		ia.scanner = bufio.NewScanner(ia.input)
+	}
+	if ia.scanner.Scan() {
+		return strings.TrimSpace(ia.scanner.Text()), nil
+	}
+	if err := ia.scanner.Err(); err != nil {
+		return "", fmt.Errorf("read input: %w", err)
+	}
+	return "", io.EOF
+}
 
-	fmt.Fprintln(ia.output, "")
-	fmt.Fprintln(ia.output, headerStyle.Render("Adoption Preview"))
-	fmt.Fprintln(ia.output, strings.Repeat("─", 60))
-
-	totalFiles := 0
-	for _, group := range groups {
-		totalFiles += len(group.Files)
-		fmt.Fprintf(ia.output, "\nPackage: %s\n", accentStyle.Render(group.PackageName))
-		for _, file := range group.Files {
-			baseName := filepath.Base(file)
-			fmt.Fprintf(ia.output, "  %s → %s\n",
-				baseName,
-				accentStyle.Render(filepath.Join(group.PackageName, baseName)),
-			)
+func (ia *InteractiveAdopter) packageName(suggested, prompt string) (string, error) {
+	for {
+		fmt.Fprint(ia.output, prompt+" Accept package name? [Y/n/edit]: ")
+		response, err := ia.readLine()
+		if err != nil {
+			return "", err
+		}
+		switch strings.ToLower(response) {
+		case "", "y", "yes":
+			return suggested, nil
+		case "n", "no":
+			return "", nil
+		case "e", "edit":
+			fmt.Fprint(ia.output, prompt+" Enter package name: ")
+			name, err := ia.readLine()
+			if err != nil {
+				return "", err
+			}
+			if scanner.IsReservedPackageName(name) {
+				fmt.Fprintf(ia.output, "%q is reserved. Choose another name.\n", name)
+				continue
+			}
+			if name != "" && name != "." && name != ".." && filepath.Base(name) == name && !filepath.IsAbs(name) {
+				return name, nil
+			}
+			fmt.Fprintln(ia.output, "Enter a package name without path separators.")
+		default:
+			fmt.Fprintln(ia.output, "Invalid choice. Enter y, n or edit.")
 		}
 	}
+}
 
-	fmt.Fprintln(ia.output, "")
-	fmt.Fprintf(ia.output, "Total: %s files into %s packages\n",
-		accentStyle.Render(strconv.Itoa(totalFiles)),
-		accentStyle.Render(strconv.Itoa(len(groups))),
-	)
-	fmt.Fprintln(ia.output, "")
-	fmt.Fprintln(ia.output, warningStyle.Render("⚠")+" Files will be moved and symlinks created.")
-	fmt.Fprintln(ia.output, "")
+func countLabel(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return fmt.Sprintf("%d %s", n, noun)
+}
 
+// RenderPreview uses the adoption planner for both command-line and interactive input.
+func RenderPreview(ctx context.Context, out io.Writer, client *dot.Client, groups []AdoptGroup) error {
+	var plan dot.Plan
+	if client != nil {
+		files := make(map[string][]string, len(groups))
+		for _, group := range groups {
+			files[group.PackageName] = group.Files
+		}
+		var err error
+		plan, err = client.PlanAdoptBatch(ctx, files)
+		if err != nil {
+			return err
+		}
+	}
+	var summary strings.Builder
+	total := 0
+	for _, group := range groups {
+		total += len(group.Files)
+		fmt.Fprintf(&summary, "\nPackage: %s\n", group.PackageName)
+		if client == nil {
+			for _, file := range group.Files {
+				fmt.Fprintf(&summary, "  %s\n", file)
+			}
+			continue
+		}
+		for _, op := range plan.OperationsForPackage(group.PackageName) {
+			fmt.Fprintf(&summary, "  %s\n", op.String())
+		}
+	}
+	if client != nil && client.Config().DryRun {
+		fmt.Fprint(out, "[DRY RUN] ")
+	}
+	fmt.Fprintln(out, "Adoption Preview")
+	fmt.Fprint(out, summary.String())
+	fmt.Fprintf(out, "\nTotal: %s into %s\n", countLabel(total, "file"), countLabel(len(groups), "package"))
+	return nil
+}
+
+func (ia *InteractiveAdopter) confirmAdoption() bool {
+	fmt.Fprintln(ia.output, "Files will be moved and symlinks created.")
 	fmt.Fprint(ia.output, "Proceed with adoption? [y/N]: ")
 
-	scanner := bufio.NewScanner(ia.input)
-	if !scanner.Scan() {
-		return false
-	}
-
-	response := strings.TrimSpace(strings.ToLower(scanner.Text()))
-	return response == "y" || response == "yes"
+	response, err := ia.readLine()
+	return err == nil && (strings.EqualFold(response, "y") || strings.EqualFold(response, "yes"))
 }
 
 // formatSize formats bytes into human-readable size.

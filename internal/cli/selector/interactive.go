@@ -4,6 +4,7 @@ package selector
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,9 @@ import (
 
 	"github.com/yaklabco/dot/internal/cli/terminal"
 )
+
+// ErrCanceled distinguishes quitting selection from choosing an empty set.
+var ErrCanceled = errors.New("installation canceled")
 
 // PackageSelector defines the interface for selecting packages.
 type PackageSelector interface {
@@ -70,7 +74,7 @@ func (s *InteractiveSelector) Select(ctx context.Context, packages []string) ([]
 	// Display footer
 	fmt.Fprintln(s.output, "")
 	fmt.Fprintln(s.output, separatorStyle.Render(strings.Repeat("─", contentWidth)))
-	fmt.Fprintln(s.output, instructionStyle.Render("Select: numbers (1,2,3), ranges (1-5), all, none"))
+	fmt.Fprintln(s.output, instructionStyle.Render("Select: numbers (1,2,3), ranges (1-5), all, none (keep checkout), q (cancel)"))
 	fmt.Fprintln(s.output, "")
 	fmt.Fprint(s.output, promptStyle.Render("❯")+" ")
 
@@ -93,6 +97,9 @@ func (s *InteractiveSelector) Select(ctx context.Context, packages []string) ([]
 		}
 
 		input := strings.TrimSpace(scanner.Text())
+		if strings.EqualFold(input, "q") {
+			return nil, ErrCanceled
+		}
 		if input == "" {
 			promptStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("109")).Bold(true)
 			fmt.Fprint(s.output, promptStyle.Render("❯")+" ")
@@ -260,8 +267,8 @@ func formatPackagesMultiColumn(packages []string, termWidth int) string {
 	// Find maximum package name length
 	maxNameLen := 0
 	for _, pkg := range packages {
-		if len(pkg) > maxNameLen {
-			maxNameLen = len(pkg)
+		if lipgloss.Width(pkg) > maxNameLen {
+			maxNameLen = lipgloss.Width(pkg)
 		}
 	}
 
@@ -300,7 +307,7 @@ func formatPackagesMultiColumn(packages []string, termWidth int) string {
 			// Format: colored right-aligned number + spaces + colored package name
 			number := idx + 1
 			numberStr := fmt.Sprintf("%*d", numWidth, number)
-			packageStr := fmt.Sprintf("%-*s", maxNameLen, packages[idx])
+			packageStr := packages[idx] + strings.Repeat(" ", maxNameLen-lipgloss.Width(packages[idx]))
 
 			result.WriteString(numberStyle.Render(numberStr))
 			result.WriteString("  ")
@@ -330,8 +337,8 @@ func calculateContentWidth(packages []string, termWidth int) int {
 
 	maxNameLen := 0
 	for _, pkg := range packages {
-		if len(pkg) > maxNameLen {
-			maxNameLen = len(pkg)
+		if lipgloss.Width(pkg) > maxNameLen {
+			maxNameLen = lipgloss.Width(pkg)
 		}
 	}
 

@@ -1,1 +1,1 @@
-Error: check for updates: parse current version: invalid version format: test
+Error: Update checks require a release version. Rebuild this development build from source or install a published release

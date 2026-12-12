@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	_ "net/http/pprof" // #nosec G108 -- pprof is intentionally exposed for diagnostics
 	"os"
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,22 +44,40 @@ func run() int {
 	// Setup signal handling for graceful shutdown
 	ctx := setupSignalHandler()
 
-	// Setup profiling (CPU, memory, pprof server)
-	cleanup := setupProfiling()
-	defer cleanup()
-
 	// Create a result holder for doctor command exit code determination
 	doctorResult := &DoctorResultHolder{}
 	ctx = WithDoctorResultHolder(ctx, doctorResult)
 
 	resolvedVersion := resolveVersion(version)
 	rootCmd := NewRootCommand(resolvedVersion, commit, date)
+	cliFlags.process = true
+	var cleanup func() error
+	prepare := rootCmd.PersistentPreRunE
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := prepare(cmd, args); err != nil {
+			return err
+		}
+		var err error
+		cleanup, err = setupProfilingWithFlags(&cliFlags)
+		return err
+	}
 
 	// Execute command with fang for enhanced output. Fang derives its own
 	// --version from build info and ignores cobra's Version field, so the
 	// resolved version must be passed explicitly (issue #85).
-	err := fang.Execute(ctx, rootCmd, fang.WithVersion(resolvedVersion))
+	err := fang.Execute(ctx, rootCmd, fang.WithVersion(resolvedVersion), fang.WithErrorHandler(func(io.Writer, fang.Styles, error) {}))
+	if cleanup != nil {
+		err = errors.Join(err, cleanup())
+	}
+	if ctx.Err() != nil {
+		if err == nil {
+			err = ctx.Err()
+		}
+		reportFailure(rootCmd.ErrOrStderr(), err)
+		return 130
+	}
 	if err != nil {
+		reportFailure(rootCmd.ErrOrStderr(), err)
 		return 1
 	}
 
@@ -64,92 +87,6 @@ func run() int {
 	}
 
 	return 0
-}
-
-// setupProfiling initializes CPU profiling, memory profiling, and pprof HTTP server based on flags.
-// Returns a cleanup function that should be deferred.
-func setupProfiling() func() {
-	return setupProfilingWithFlags(GetCLIFlags())
-}
-
-// setupProfilingWithFlags initializes profiling from explicit CLI flags.
-func setupProfilingWithFlags(flags *CLIFlags) func() {
-	cleanupFuncs := []func(){}
-
-	// CPU profiling
-	if flags.cpuProfile != "" {
-		f, err := os.Create(flags.cpuProfile)
-		if err != nil {
-			slog.Error("failed to create CPU profile", "error", err, "file", flags.cpuProfile)
-		} else {
-			if err := pprof.StartCPUProfile(f); err != nil {
-				slog.Error("failed to start CPU profile", "error", err)
-				f.Close()
-			} else {
-				slog.Info("CPU profiling enabled", "file", flags.cpuProfile)
-				cpuFile := flags.cpuProfile // Capture for closure
-				cleanupFuncs = append(cleanupFuncs, func() {
-					pprof.StopCPUProfile()
-					f.Close()
-					slog.Info("CPU profile written", "file", cpuFile)
-				})
-			}
-		}
-	}
-
-	// pprof HTTP server
-	if flags.pprofAddr != "" {
-		addr := flags.pprofAddr // Capture for closure
-		// #nosec G114 -- pprof server is for diagnostics only, no timeout needed
-		pprofServer := &http.Server{
-			Addr:              addr,
-			ReadHeaderTimeout: 10 * time.Second, // Prevent Slowloris attacks
-		}
-		go func() {
-			slog.Info("starting pprof server", "addr", addr)
-			// The pprof handlers are automatically registered via the import
-			if err := pprofServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				slog.Error("pprof server failed", "error", err)
-			}
-		}()
-		cleanupFuncs = append(cleanupFuncs, func() {
-			slog.Info("shutting down pprof server")
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := pprofServer.Shutdown(ctx); err != nil {
-				slog.Error("pprof server shutdown failed", "error", err)
-			} else {
-				slog.Info("pprof server stopped")
-			}
-		})
-	}
-
-	// Memory profile (written on exit)
-	if flags.memProfile != "" {
-		memFile := flags.memProfile // Capture for closure
-		cleanupFuncs = append(cleanupFuncs, func() {
-			f, err := os.Create(memFile)
-			if err != nil {
-				slog.Error("failed to create memory profile", "error", err, "file", memFile)
-				return
-			}
-			defer f.Close()
-
-			runtime.GC() // Run GC before taking heap profile
-			if err := pprof.WriteHeapProfile(f); err != nil {
-				slog.Error("failed to write memory profile", "error", err)
-			} else {
-				slog.Info("memory profile written", "file", memFile)
-			}
-		})
-	}
-
-	// Return cleanup function that runs all cleanup funcs
-	return func() {
-		for _, cleanup := range cleanupFuncs {
-			cleanup()
-		}
-	}
 }
 
 // setupSignalHandler creates a context that is canceled on interrupt signals.
@@ -165,8 +102,7 @@ func setupSignalHandler() context.Context {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		sig := <-sigChan
-		slog.Info("received signal, initiating graceful shutdown", "signal", sig)
+		<-sigChan
 		cancel()
 
 		// Give atomic operations time to complete their current transaction
@@ -174,8 +110,7 @@ func setupSignalHandler() context.Context {
 		time.Sleep(cleanupGracePeriod)
 
 		// Force exit if second signal received
-		sig = <-sigChan
-		slog.Error("received second signal, forcing exit", "signal", sig)
+		<-sigChan
 		// Only force exit if not in test mode
 		if !isTestMode() {
 			os.Exit(130) // 128 + SIGINT(2)
@@ -243,4 +178,87 @@ func isArgValidationError(err error) bool {
 	}
 
 	return false
+}
+
+// setupProfilingWithFlags acquires all requested outputs before the command
+// starts. Both failed initialization and failed commands release resources.
+func setupProfilingWithFlags(flags *CLIFlags) (func() error, error) {
+	var finish []func() error
+	cleanup := func() error {
+		var err error
+		for i := len(finish) - 1; i >= 0; i-- {
+			err = errors.Join(err, finish[i]())
+		}
+		return err
+	}
+	fail := func(option string, cause error) (func() error, error) {
+		return nil, errors.Join(fmt.Errorf("initialize %s: %w", option, cause), cleanup())
+	}
+	if flags.pprofAddr != "" {
+		listener, err := net.Listen("tcp", flags.pprofAddr)
+		if err != nil {
+			return fail("--pprof", err)
+		}
+		server := &http.Server{ReadHeaderTimeout: 10 * time.Second}
+		done := make(chan error, 1)
+		go func() { done <- server.Serve(listener) }()
+		finish = append(finish, func() error {
+			err := server.Close()
+			if serveErr := <-done; !errors.Is(serveErr, http.ErrServerClosed) {
+				return errors.Join(err, serveErr)
+			}
+			return err
+		})
+	}
+	if flags.memProfile != "" {
+		f, err := os.Create(flags.memProfile)
+		if err != nil {
+			return fail("--mem-profile", err)
+		}
+		finish = append(finish, func() error {
+			runtime.GC()
+			return errors.Join(pprof.WriteHeapProfile(f), f.Close())
+		})
+	}
+	if flags.cpuProfile != "" {
+		f, err := os.Create(flags.cpuProfile)
+		if err != nil {
+			return fail("--cpu-profile", err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			_ = f.Close()
+			return fail("--cpu-profile", err)
+		}
+		finish = append(finish, func() error {
+			pprof.StopCPUProfile()
+			return f.Close()
+		})
+	}
+	return cleanup, nil
+}
+
+// jsonDiagnostics handles human-oriented diagnostics written directly by a
+// command. The logger and process-level error handler use the original stream.
+type jsonDiagnostics struct {
+	logger *slog.Logger
+}
+
+func (d jsonDiagnostics) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimSpace(string(p)), "\n") {
+		if message, warning := strings.CutPrefix(line, "Warning:"); warning {
+			d.logger.Warn(strings.TrimSpace(message))
+		} else if line != "" {
+			d.logger.Info(line)
+		}
+	}
+	return len(p), nil
+}
+
+func reportFailure(out io.Writer, err error) {
+	message := withRemediation(err).Error()
+	if GetCLIFlags().logJSON || slices.Contains(os.Args, "--log-json") || slices.Contains(os.Args, "--log-json=true") {
+		slog.New(slog.NewJSONHandler(out, nil)).Error(message)
+		return
+	}
+	fmt.Fprintf(out, "Error: %s\n", message)
 }

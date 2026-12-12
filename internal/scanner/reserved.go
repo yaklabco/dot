@@ -18,3 +18,9 @@ func IsReservedPackageName(name string) bool {
 func GetReservedPackageReason(name string) string {
 	return "Package name is reserved for dot's internal use"
 }
+
+// IsPackageDirectory applies to automatic discovery. Users may explicitly
+// name non-reserved directories even if they are normally dependencies.
+func IsPackageDirectory(name string) bool {
+	return name != "" && !strings.HasPrefix(name, ".") && name != "vendor" && name != "node_modules" && !IsReservedPackageName(name)
+}

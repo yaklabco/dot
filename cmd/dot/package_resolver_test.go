@@ -84,16 +84,20 @@ func TestResolvePackageDirectory_ParentSearch(t *testing.T) {
 }
 
 func TestResolvePackageDirectory_DefaultFallback(t *testing.T) {
-	os.Unsetenv("DOT_PACKAGE_DIR")
-
-	// From a directory that doesn't have .dotbootstrap.yaml and no config file
-	// Should fall back to ~/.dotfiles
-	result, err := resolvePackageDirectory(".")
+	isolatedConfig(t)
+	t.Setenv("DOT_DIRECTORIES_PACKAGE", "")
+	require.NoError(t, os.Mkdir(".dotfiles", 0700))
+	require.NoError(t, os.Mkdir("cwd", 0700))
+	t.Chdir("cwd")
+	cwd, err := os.Getwd()
 	require.NoError(t, err)
-
-	// Result should be an absolute path
-	assert.NotEmpty(t, result)
-	assert.True(t, filepath.IsAbs(result), "result should be absolute path")
+	result, err := resolvePackageDirectory("")
+	require.NoError(t, err)
+	assert.Equal(t, cwd, result)
+	out, _, err := runSettingsCLI("config", "get", "directories.package", "--show-origin")
+	require.NoError(t, err)
+	assert.Contains(t, out, cwd)
+	assert.Contains(t, out, "current directory (default)")
 }
 
 func TestIsDotfilesRepo(t *testing.T) {

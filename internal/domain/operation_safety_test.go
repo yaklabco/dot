@@ -173,6 +173,19 @@ func TestFileDelete_Rollback_WithoutBackupReportsImpossible(t *testing.T) {
 	assert.ErrorAs(t, err, &impossibleErr)
 }
 
+func TestFileBackupRefusesExistingCopy(t *testing.T) {
+	fs := adapters.NewMemFS()
+	ctx := t.Context()
+	require.NoError(t, fs.MkdirAll(ctx, "/test", 0700))
+	require.NoError(t, fs.WriteFile(ctx, "/test/file", []byte("latest"), 0600))
+	require.NoError(t, fs.WriteFile(ctx, "/test/file.bak", []byte("original"), 0600))
+	op := domain.NewFileBackup("backup", domain.MustParsePath("/test/file"), domain.MustParsePath("/test/file.bak"))
+	require.Error(t, op.Execute(ctx, fs))
+	original, err := fs.ReadFile(ctx, "/test/file.bak")
+	require.NoError(t, err)
+	require.Equal(t, "original", string(original))
+}
+
 // FileBackup rollback: must never delete the backup while the original is gone.
 
 func TestFileBackup_Rollback_PreservesBackupWhenOriginalMissing(t *testing.T) {

@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -85,8 +86,31 @@ func (c *OrphanCheck) loadManifestOrEmpty(ctx context.Context) (manifest.Manifes
 	return manifest.Manifest{}, nil
 }
 
+// Keep traversal limits local to this manifest snapshot. A scoped scan starts
+// at the target root and only descends through ancestors of managed links.
+type orphanScan struct {
+	*OrphanCheck
+	managedDirs map[string]bool
+}
+
+func (c *OrphanCheck) prepareScan(m *manifest.Manifest) (orphanScan, []string) {
+	scan := orphanScan{OrphanCheck: c}
+	dirs := c.determineScanDirectories(m)
+	if c.config.Mode != ScanScoped || len(c.config.ScopeToDirs) != 0 {
+		return scan, c.normalizeAndDeduplicateDirs(dirs)
+	}
+	if len(dirs) == 0 {
+		return scan, nil
+	}
+	scan.managedDirs = make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		scan.managedDirs[filepath.Join(c.targetDir, dir)] = true
+	}
+	return scan, []string{c.targetDir}
+}
+
 // performScan executes sequential or parallel directory scan.
-func (c *OrphanCheck) performScan(ctx context.Context, rootDirs []string, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet) ([]Issue, DiagnosticStats) {
+func (c *orphanScan) performScan(ctx context.Context, rootDirs []string, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet) ([]Issue, DiagnosticStats) {
 	workers := c.config.MaxWorkers
 	if workers <= 0 {
 		workers = runtime.NumCPU()
@@ -95,7 +119,7 @@ func (c *OrphanCheck) performScan(ctx context.Context, rootDirs []string, m *man
 	stats := DiagnosticStats{}
 	localIssues := make([]Issue, 0)
 
-	if workers == 1 || len(rootDirs) == 1 {
+	if workers == 1 || len(rootDirs) <= 1 {
 		c.scanSequential(ctx, rootDirs, m, linkSet, ignoreSet, &localIssues, &stats)
 	} else {
 		c.scanParallel(ctx, rootDirs, workers, m, linkSet, ignoreSet, &localIssues, &stats)
@@ -105,14 +129,14 @@ func (c *OrphanCheck) performScan(ctx context.Context, rootDirs []string, m *man
 }
 
 // scanSequential performs sequential directory scanning.
-func (c *OrphanCheck) scanSequential(ctx context.Context, rootDirs []string, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet, localIssues *[]Issue, stats *DiagnosticStats) {
+func (c *orphanScan) scanSequential(ctx context.Context, rootDirs []string, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet, localIssues *[]Issue, stats *DiagnosticStats) {
 	for _, dir := range rootDirs {
 		c.scanDirectory(ctx, dir, m, linkSet, ignoreSet, localIssues, stats)
 	}
 }
 
 // scanParallel performs parallel directory scanning.
-func (c *OrphanCheck) scanParallel(ctx context.Context, rootDirs []string, workers int, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet, localIssues *[]Issue, stats *DiagnosticStats) {
+func (c *orphanScan) scanParallel(ctx context.Context, rootDirs []string, workers int, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet, localIssues *[]Issue, stats *DiagnosticStats) {
 	resultChan := make(chan scanResult, len(rootDirs))
 	dirChan := make(chan string, len(rootDirs))
 	var wg sync.WaitGroup
@@ -168,6 +192,7 @@ func (c *OrphanCheck) scanParallel(ctx context.Context, rootDirs []string, worke
 		stats.TotalLinks += res.stats.TotalLinks
 		stats.BrokenLinks += res.stats.BrokenLinks
 		stats.OrphanedLinks += res.stats.OrphanedLinks
+		stats.IgnoredLinks += res.stats.IgnoredLinks
 	}
 }
 
@@ -211,15 +236,15 @@ func (c *OrphanCheck) Run(ctx context.Context) (domain.CheckResult, error) {
 		return result, err
 	}
 
-	scanDirs := c.determineScanDirectories(&m)
-	rootDirs := c.normalizeAndDeduplicateDirs(scanDirs)
+	scan, rootDirs := c.prepareScan(&m)
 	linkSet := c.buildManagedLinkSet(&m)
 	ignoreSet := c.buildIgnoreSet(&m)
 
-	localIssues, stats := c.performScan(ctx, rootDirs, &m, linkSet, ignoreSet)
+	localIssues, stats := scan.performScan(ctx, rootDirs, &m, linkSet, ignoreSet)
 
 	result.Issues = convertIssuesToDomain(localIssues)
 	result.Stats["orphaned_links"] = stats.OrphanedLinks
+	result.Stats["ignored_links"] = stats.IgnoredLinks
 	result.Stats["total_links"] = stats.TotalLinks
 	result.Stats["broken_links"] = stats.BrokenLinks
 
@@ -258,7 +283,7 @@ type scanResult struct {
 	stats  DiagnosticStats
 }
 
-func (c *OrphanCheck) scanWorker(ctx context.Context, wg *sync.WaitGroup, dirChan chan string, resultChan chan scanResult, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet) {
+func (c *orphanScan) scanWorker(ctx context.Context, wg *sync.WaitGroup, dirChan chan string, resultChan chan scanResult, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet) {
 	defer wg.Done()
 	for dir := range dirChan {
 		if ctx.Err() != nil {
@@ -276,7 +301,7 @@ func (c *OrphanCheck) scanWorker(ctx context.Context, wg *sync.WaitGroup, dirCha
 	}
 }
 
-func (c *OrphanCheck) scanDirectory(ctx domain.Context, dir string, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet, issues *[]Issue, stats *DiagnosticStats) {
+func (c *orphanScan) scanDirectory(ctx domain.Context, dir string, m *manifest.Manifest, linkSet map[string]struct{}, ignoreSet *ignore.IgnoreSet, issues *[]Issue, stats *DiagnosticStats) {
 	// Recursive scan logic
 	entries, err := c.fs.ReadDir(ctx, dir)
 	if err != nil {
@@ -290,14 +315,15 @@ func (c *OrphanCheck) scanDirectory(ctx domain.Context, dir string, m *manifest.
 
 		fullPath := filepath.Join(dir, entry.Name())
 
-		// Check skip patterns
-		if c.shouldSkipDirectory(fullPath) {
-			continue
-		}
-
 		if entry.Type()&os.ModeSymlink != 0 {
 			c.checkForOrphanedLink(ctx, fullPath, m, linkSet, ignoreSet, issues, stats)
 		} else if entry.IsDir() {
+			if c.managedDirs != nil && !c.managedDirs[fullPath] {
+				continue
+			}
+			if c.shouldSkipDirectory(fullPath) {
+				continue
+			}
 			// Check max depth
 			depth := c.calculateDepth(fullPath)
 			if c.config.MaxDepth > 0 && depth > c.config.MaxDepth {
@@ -325,55 +351,49 @@ func (c *OrphanCheck) checkForOrphanedLink(ctx context.Context, fullPath string,
 	_, managedFull := linkSet[normalizedFull]
 	managed := managedRel || managedFull
 
-	if !managed {
-		if m.Doctor != nil {
-			if _, ignored := m.Doctor.IgnoredLinks[relPath]; ignored {
-				return
-			}
-		}
-		if ignoreSet != nil && ignoreSet.ShouldIgnore(relPath) {
-			return
-		}
-
-		stats.TotalLinks++
-		stats.OrphanedLinks++
-
-		target, err := c.fs.ReadLink(ctx, fullPath)
-		if err == nil {
-			// Resolve target
-			var absTarget string
-			if filepath.IsAbs(target) {
-				absTarget = target
-			} else {
-				absTarget = filepath.Join(filepath.Dir(fullPath), target)
-			}
-
-			// fmt.Printf("DEBUG: Checking broken link for %s -> %s (abs: %s)\n", fullPath, target, absTarget)
-			_, err = c.fs.Stat(ctx, absTarget)
-			// if err != nil {
-			// 	fmt.Printf("DEBUG: Stat error for %s: %v (IsNotExist: %v)\n", absTarget, err, os.IsNotExist(err))
-			// }
-			if err != nil && os.IsNotExist(err) {
-				stats.BrokenLinks++
-				*issues = append(*issues, Issue{
-					Severity:   domain.IssueSeverityError,
-					Type:       IssueOrphanedLink,
-					Path:       relPath,
-					Message:    "Unmanaged symlink with broken target: " + target,
-					Suggestion: "Remove manually or fix target",
-				})
-				return
-			}
-		}
-
-		*issues = append(*issues, Issue{
-			Severity:   domain.IssueSeverityWarning,
-			Type:       IssueOrphanedLink,
-			Path:       relPath,
-			Message:    "Symlink not managed by dot",
-			Suggestion: "Use 'dot adopt' to bring under management",
-		})
+	if managed {
+		return
 	}
+	target, readErr := c.fs.ReadLink(ctx, fullPath)
+	resolved := domain.LinkDestination(c.fs, fullPath, target)
+	ignored, previous := checkOrphanIgnore(m, ignoreSet, relPath, target, resolved, readErr)
+	if ignored {
+		stats.IgnoredLinks++
+		return
+	}
+	stats.TotalLinks++
+	stats.OrphanedLinks++
+	issue := Issue{Severity: domain.IssueSeverityWarning, Type: IssueOrphanedLink, Path: relPath, Message: "Symlink not managed by dot", Suggestion: "Use 'dot adopt' to bring under management"}
+	if readErr == nil {
+		if _, err := c.fs.Stat(ctx, resolved); err != nil && os.IsNotExist(err) {
+			stats.BrokenLinks++
+			issue.Severity = domain.IssueSeverityError
+			issue.Message = "Unmanaged symlink with broken target: " + target
+			issue.Suggestion = "Remove manually or fix target"
+		}
+	}
+	issue.Message += previous
+	*issues = append(*issues, issue)
+}
+
+// A changed link must be reviewed even when it also matches a broader rule.
+func checkOrphanIgnore(m *manifest.Manifest, rules *ignore.IgnoreSet, path, target, resolved string, readErr error) (bool, string) {
+	if m.Doctor != nil {
+		if old, explicit := m.Doctor.IgnoredLinks[path]; explicit {
+			if readErr == nil && old.Target == target {
+				return true, ""
+			}
+			previous := fmt.Sprintf(". Previously ignored target %q changed to %q", old.Target, target)
+			if old.Reason != "" {
+				previous += ". Previous reason: " + old.Reason
+			}
+			return false, previous
+		}
+		if readErr == nil && MatchingTargetPattern(resolved, m.Doctor.IgnoredTargetPatterns) != "" {
+			return true, ""
+		}
+	}
+	return rules != nil && rules.ShouldIgnore(path), ""
 }
 
 func (c *OrphanCheck) determineScanDirectories(m *manifest.Manifest) []string {
@@ -435,8 +455,9 @@ func (c *OrphanCheck) calculateDepth(path string) int {
 
 func (c *OrphanCheck) shouldSkipDirectory(path string) bool {
 	base := filepath.Base(path)
+	relative, err := filepath.Rel(c.targetDir, path)
 	for _, pattern := range c.config.SkipPatterns {
-		if base == pattern {
+		if base == pattern || (err == nil && filepath.ToSlash(relative) == pattern) {
 			return true
 		}
 	}

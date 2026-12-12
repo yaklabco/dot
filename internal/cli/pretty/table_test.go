@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -322,7 +323,9 @@ func TestTableWriter_MaxWidth(t *testing.T) {
 	output := tw.RenderString()
 
 	// Verify table renders with content
-	// Note: lipgloss/table handles its own sizing, MaxWidth is informational
+	for _, line := range strings.Split(output, "\n") {
+		assert.LessOrEqual(t, lipgloss.Width(line), 40)
+	}
 	assert.NotEmpty(t, output)
 	assert.Contains(t, output, "NAME")
 	assert.Contains(t, output, "DESCRIPTION")

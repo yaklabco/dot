@@ -7,11 +7,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"time"
+	"strconv"
+	"strings"
 
 	"golang.org/x/term"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/yaklabco/dot/internal/cli/terminal"
 	"github.com/yaklabco/dot/pkg/dot"
 )
@@ -36,6 +38,8 @@ type CLIFlags struct {
 	noDefaults     bool
 	noDotignore    bool
 	batch          bool
+	process        bool
+	settings       *settings
 }
 
 // cliFlags is the package-level flags instance used during command execution.
@@ -75,6 +79,8 @@ func NewRootCommand(version, commit, date string) *cobra.Command {
 	cliFlags = CLIFlags{}
 	rootCmd := &cobra.Command{
 		Use:   "dot",
+		Args:  argsWithUsage(cobra.NoArgs),
+		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 		Short: "Modern symlink manager for dotfiles",
 		Long: `dot is a type-safe dotfile manager written in Go.
 
@@ -96,18 +102,11 @@ comprehensive conflict detection, and incremental updates.`,
 			// Update package-level context for GetCLIFlags() backward compatibility
 			cliContext = ctx
 
-			// Perform startup version check (async, non-blocking)
-			performStartupVersionCheckAsync(version)
-			return nil
+			return prepareSettings(cmd, args, version)
 		},
 	}
 
-	// Set up flag error function to show usage on flag parsing errors
-	rootCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n\n", err)
-		_ = cmd.Usage()
-		return err
-	})
+	rootCmd.SetFlagErrorFunc(usageError)
 
 	// Global flags
 	rootCmd.PersistentFlags().StringVarP(&cliFlags.packageDir, "dir", "d", ".",
@@ -132,9 +131,9 @@ comprehensive conflict detection, and incremental updates.`,
 	rootCmd.PersistentFlags().CountVarP(&cliFlags.verbose, "verbose", "v",
 		"Increase verbosity: -v (info), -vv (debug), -vvv (trace)")
 	rootCmd.PersistentFlags().BoolVarP(&cliFlags.quiet, "quiet", "q", false,
-		"Suppress all non-error output")
+		"Suppress routine messages and keep requested data")
 	rootCmd.PersistentFlags().BoolVar(&cliFlags.logJSON, "log-json", false,
-		"Output logs in JSON format")
+		"Write diagnostics and errors as one JSON object per line to stderr")
 	rootCmd.PersistentFlags().BoolVar(&cliFlags.noColor, "no-color", false,
 		"Disable color output")
 	rootCmd.PersistentFlags().StringVar(&cliFlags.cpuProfile, "cpu-profile", "",
@@ -144,7 +143,7 @@ comprehensive conflict detection, and incremental updates.`,
 	rootCmd.PersistentFlags().StringVar(&cliFlags.pprofAddr, "pprof", "",
 		"Enable pprof HTTP server on address (e.g. :6060)")
 	rootCmd.PersistentFlags().BoolVar(&cliFlags.batch, "batch", false,
-		"Batch mode for scripting (implies --quiet and non-interactive prompts)")
+		"Disable prompts, paging and routine success messages. Keep requested data")
 	rootCmd.PersistentFlags().StringSliceVar(&cliFlags.ignorePatterns, "ignore", []string{},
 		"Additional ignore patterns (glob format, supports !negation)")
 	rootCmd.PersistentFlags().StringVar(&cliFlags.maxFileSize, "max-file-size", "",
@@ -168,8 +167,70 @@ comprehensive conflict detection, and incremental updates.`,
 		newSyncCommand(),
 		newUpgradeCommand(version),
 	)
+	registerOptionCompletions(rootCmd)
+	// Cobra captures its output writer at registration. Resolve the actual
+	// stream at execution so embedders can still replace it with SetOut.
+	rootCmd.SetOut(completionOutput{rootCmd})
+	rootCmd.InitDefaultCompletionCmd()
+	rootCmd.SetOut(nil)
+	for _, sub := range rootCmd.Commands() {
+		if sub.Name() == "completion" {
+			sub.Args = argsWithUsage(cobra.NoArgs)
+			sub.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+		}
+	}
 
 	return rootCmd
+}
+
+type completionOutput struct{ root *cobra.Command }
+
+func (w completionOutput) Write(p []byte) (int, error) {
+	return w.root.OutOrStdout().Write(p)
+}
+
+func prepareSettings(cmd *cobra.Command, args []string, version string) error {
+	if cmd.Name() == "help" {
+		topic, remaining, err := cmd.Root().Find(args)
+		if err != nil {
+			return err
+		}
+		return argsWithUsage(cobra.NoArgs)(topic, remaining)
+	}
+	if cmd.Name() == "__complete" || cmd.Name() == "__completeNoDesc" ||
+		cmd.Name() == "completion" || (cmd.Parent() != nil && cmd.Parent().Name() == "completion") {
+		return nil
+	}
+	s, err := commandSettings(cmd)
+	if err != nil {
+		return err
+	}
+	cliFlags.settings = s
+	cliFlags.dryRun = s.cfg.Operations.DryRun
+	configureDiagnostics(cmd, s)
+	startupNotification(cmd, version, s)
+	return nil
+}
+
+func configureDiagnostics(cmd *cobra.Command, s *settings) {
+	if !changed(cmd, "verbose") {
+		cliFlags.verbose = max(0, s.cfg.Output.Verbosity-1)
+	}
+	if !changed(cmd, "quiet") && s.cfg.Output.Verbosity == 0 {
+		cliFlags.quiet = true
+	}
+	if !changed(cmd, "log-json") {
+		cliFlags.logJSON = s.cfg.Logging.Format == "json"
+	}
+	if cliFlags.logJSON && cmd != cmd.Root() {
+		cmd.SetErr(jsonDiagnostics{slog.New(slog.NewJSONHandler(cmd.ErrOrStderr(), nil))})
+	}
+	if cliFlags.verbose > 0 && !cliFlags.quiet {
+		createLoggerWithFlags(&cliFlags).Info(cmd.Context(), "Resolved configuration",
+			"package", s.cfg.Directories.Package, "package_source", s.origin("directories.package"),
+			"target", s.cfg.Directories.Target, "target_source", s.origin("directories.target"),
+			"user_config", s.user, "repo_config", s.repo)
+	}
 }
 
 // buildConfig creates a dot.Config from CLI flags and adapters.
@@ -178,171 +239,82 @@ func buildConfig() (dot.Config, error) {
 	return buildConfigWithFlags(GetCLIFlags(), nil)
 }
 
-// buildIgnoreConfig builds the ignore configuration from extended config and CLI flags.
-func buildIgnoreConfig(flags *CLIFlags, extCfg *dot.ExtendedConfig) (bool, bool, bool, []string, int64, error) {
-	useDefaults := true
-	perPackageIgnore := true
-	interactiveLargeFiles := true
-	ignorePatterns := make([]string, 0)
-	maxFileSize := int64(0)
-
-	// Load from config file if available
-	if extCfg != nil {
-		useDefaults = extCfg.Ignore.UseDefaults
-		perPackageIgnore = extCfg.Ignore.PerPackageIgnore
-		interactiveLargeFiles = extCfg.Ignore.InteractiveLargeFiles
-		ignorePatterns = append(ignorePatterns, extCfg.Ignore.Patterns...)
-		maxFileSize = extCfg.Ignore.MaxFileSize
-	}
-
-	// Apply flag overrides (flags take precedence)
-	if flags.noDefaults {
-		useDefaults = false
-	}
-	if flags.noDotignore {
-		perPackageIgnore = false
-	}
-	if flags.batch {
-		interactiveLargeFiles = false
-	}
-	if len(flags.ignorePatterns) > 0 {
-		ignorePatterns = append(ignorePatterns, flags.ignorePatterns...)
-	}
-	if flags.maxFileSize != "" {
-		size, err := parseFileSize(flags.maxFileSize)
-		if err != nil {
-			return false, false, false, nil, 0, fmt.Errorf("invalid max file size: %w", err)
-		}
-		maxFileSize = size
-	}
-
-	return useDefaults, perPackageIgnore, interactiveLargeFiles, ignorePatterns, maxFileSize, nil
-}
-
 // parseFileSize parses a human-readable file size string (e.g., "100MB", "1GB")
 // and returns the size in bytes. Returns 0 for empty string or "0".
 func parseFileSize(sizeStr string) (int64, error) {
+	return parseByteSize(sizeStr, false)
+}
+
+func parseByteSize(sizeStr string, allowBare bool) (int64, error) {
 	if sizeStr == "" || sizeStr == "0" {
 		return 0, nil
 	}
 
-	var value float64
-	var unit string
-
-	// Parse the numeric value and unit
-	_, err := fmt.Sscanf(sizeStr, "%f%s", &value, &unit)
-	if err != nil {
-		return 0, fmt.Errorf("invalid file size format %q: expected format like 100MB or 1GB", sizeStr)
+	numeric := strings.TrimRight(sizeStr, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	unit := sizeStr[len(numeric):]
+	value, err := strconv.ParseFloat(numeric, 64)
+	if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("invalid file size %q, use 0 or a non-negative size like 100MB", sizeStr)
+	}
+	if allowBare && unit == "" {
+		unit = "B"
 	}
 
 	// Convert to bytes based on unit
-	multiplier := int64(1)
-	switch unit {
-	case "B", "b":
-		multiplier = 1
-	case "KB", "kb", "K", "k":
-		multiplier = 1024
-	case "MB", "mb", "M", "m":
-		multiplier = 1024 * 1024
-	case "GB", "gb", "G", "g":
-		multiplier = 1024 * 1024 * 1024
-	case "TB", "tb", "T", "t":
-		multiplier = 1024 * 1024 * 1024 * 1024
-	default:
+	multiplier, ok := map[string]int64{
+		"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30, "TB": 1 << 40,
+		"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40,
+	}[strings.ToUpper(unit)]
+	if !ok {
 		return 0, fmt.Errorf("unknown size unit %q: use B, KB, MB, GB, or TB", unit)
 	}
 
-	return int64(value * float64(multiplier)), nil
+	n := value * float64(multiplier)
+	if n >= math.MaxInt64 || (value > 0 && n < 1) {
+		return 0, fmt.Errorf("file size %q is outside the supported byte range", sizeStr)
+	}
+	return int64(n), nil
 }
 
 // buildConfigWithFlags creates config from CLI flags and extended configuration.
 // This is the internal implementation used by buildConfig and command handlers.
 func buildConfigWithFlags(flags *CLIFlags, cmd *cobra.Command) (dot.Config, error) {
-	// Check batch mode first (if cmd is provided)
-	if cmd != nil {
-		if batch, _ := cmd.Flags().GetBool("batch"); batch {
-			flags.quiet = true
-		}
-	}
-
-	// Create adapters
-	fs := dot.NewOSFilesystem()
-	logger := createLoggerWithFlags(flags)
-
-	// Load extended config - check repo location first, then XDG location
-	configPath := getConfigFilePath()
-	extCfg, err := loadConfigWithRepoPriority(flags.packageDir, configPath)
+	resolved, err := resolveSettings(flags, cmd, getConfigFilePath())
 	if err != nil {
 		return dot.Config{}, fmt.Errorf("load configuration: %w", err)
 	}
-
-	// Start with config file values
-	var packageDir, targetDir, backupDir, manifestDir string
-	var backup, overwrite bool
-
-	if extCfg != nil {
-		packageDir = extCfg.Directories.Package
-		targetDir = extCfg.Directories.Target
-		backupDir = extCfg.Symlinks.BackupDir
-		manifestDir = extCfg.Directories.Manifest
-		backup = extCfg.Symlinks.Backup
-		overwrite = extCfg.Symlinks.Overwrite
-	}
-
-	// Resolve package directory using hierarchical discovery
-	// Priority: flag > env > cwd/.dotbootstrap.yaml > parent search > config > default
-	packageDir, err = resolvePackageDirectory(flags.packageDir)
-	if err != nil {
-		return dot.Config{}, fmt.Errorf("resolve package directory: %w", err)
-	}
-
-	// Override with flags for target directory if set
-	homeDir, _ := os.UserHomeDir()
-	if flags.targetDir != "" && flags.targetDir != homeDir {
-		targetDir = flags.targetDir
-	}
-
-	if flags.backupDir != "" {
-		backupDir = flags.backupDir
-	}
-
-	// Apply final defaults if still empty
-	if targetDir == "" {
-		targetDir, _ = os.UserHomeDir()
-		if targetDir == "" {
-			targetDir = "."
-		}
-	}
-
-	targetDir, err = filepath.Abs(targetDir)
-	if err != nil {
-		return dot.Config{}, fmt.Errorf("invalid target directory: %w", err)
-	}
-
-	// Build ignore configuration
-	useDefaults, perPackageIgnore, interactiveLargeFiles, ignorePatterns, maxFileSize, err := buildIgnoreConfig(flags, extCfg)
-	if err != nil {
-		return dot.Config{}, err
+	extCfg := resolved.cfg
+	linkMode := dot.LinkRelative
+	if extCfg.Symlinks.Mode == "absolute" {
+		linkMode = dot.LinkAbsolute
 	}
 
 	cfg := dot.Config{
-		PackageDir:               packageDir,
-		TargetDir:                targetDir,
-		BackupDir:                backupDir,
-		Backup:                   backup,
-		Overwrite:                overwrite,
-		ManifestDir:              manifestDir,
-		DryRun:                   flags.dryRun,
+		Settings:                 extCfg,
+		Quiet:                    flags.quiet,
+		Batch:                    flags.batch,
+		PackageDir:               extCfg.Directories.Package,
+		TargetDir:                extCfg.Directories.Target,
+		LinkMode:                 linkMode,
+		BackupDir:                extCfg.Symlinks.BackupDir,
+		Backup:                   extCfg.Symlinks.Backup,
+		Overwrite:                extCfg.Symlinks.Overwrite,
+		ManifestDir:              extCfg.Directories.Manifest,
+		DryRun:                   extCfg.Operations.DryRun,
 		Verbosity:                flags.verbose,
 		Translate:                translateConfig(extCfg),
 		PackageNameMapping:       packageNameMapping(extCfg),
-		UseDefaultIgnorePatterns: useDefaults,
-		IgnorePatterns:           ignorePatterns,
-		PerPackageIgnore:         perPackageIgnore,
-		MaxFileSize:              maxFileSize,
-		InteractiveLargeFiles:    interactiveLargeFiles,
-		FS:                       fs,
-		Logger:                   logger,
+		UseDefaultIgnorePatterns: extCfg.Ignore.UseDefaults,
+		IgnorePatterns:           extCfg.Ignore.Patterns,
+		CommandLineIgnoreCount:   len(flags.ignorePatterns),
+		PerPackageIgnore:         extCfg.Ignore.PerPackageIgnore,
+		MaxFileSize:              extCfg.Ignore.MaxFileSize,
+		InteractiveLargeFiles:    extCfg.Ignore.InteractiveLargeFiles,
+		FS:                       dot.NewOSFilesystem(),
+		Logger:                   createLoggerWithFlags(flags),
+	}
+	if cmd != nil {
+		cfg.Stderr = cmd.ErrOrStderr()
 	}
 
 	return cfg.WithDefaults(), nil
@@ -352,49 +324,6 @@ func buildConfigWithFlags(flags *CLIFlags, cmd *cobra.Command) (dot.Config, erro
 // It passes the current CLI flags to buildConfigWithFlags.
 func buildConfigWithCmd(cmd *cobra.Command) (dot.Config, error) {
 	return buildConfigWithFlags(GetCLIFlags(), cmd)
-}
-
-// loadConfigWithRepoPriority loads config checking repository location first.
-//
-// Priority order:
-//  1. If packageDir flag is set, check <packageDir>/.config/dot/config.yaml
-//  2. Otherwise, check standard repo location ~/.dotfiles/.config/dot/config.yaml
-//  3. Fall back to XDG location (provided configPath)
-//  4. Use defaults
-//
-// This allows repositories to define their own configuration without circular dependency.
-func loadConfigWithRepoPriority(packageDirFlag, xdgConfigPath string) (*dot.ExtendedConfig, error) {
-	var packageDir string
-
-	// Check if packageDir was explicitly set via flag
-	if packageDirFlag != "" && packageDirFlag != "." {
-		packageDir = packageDirFlag
-	} else {
-		// Use default packageDir location
-		homeDir, err := os.UserHomeDir()
-		if err == nil {
-			packageDir = filepath.Join(homeDir, ".dotfiles")
-		}
-	}
-
-	// Try to load from repository first
-	if packageDir != "" {
-		repoConfigPath := filepath.Join(packageDir, ".config", "dot", "config.yaml")
-		if _, err := os.Stat(repoConfigPath); err == nil {
-			// Repository config exists - use it
-			loader := dot.NewConfigLoader("dot", repoConfigPath)
-			cfg, err := loader.LoadWithEnv()
-			if err == nil {
-				return cfg, nil
-			}
-			// If repo config exists but fails to load, that's an error
-			return nil, fmt.Errorf("load repository config: %w", err)
-		}
-	}
-
-	// Fall back to XDG location
-	loader := dot.NewConfigLoader("dot", xdgConfigPath)
-	return loader.LoadWithEnv()
 }
 
 // createLogger creates appropriate logger based on CLI flags (legacy wrapper).
@@ -444,16 +373,19 @@ func formatError(err error) error {
 	return err
 }
 
-// argsWithUsage wraps a Cobra Args validator to show usage on validation errors.
+// argsWithUsage gives one correction and leaves full help available on request.
 func argsWithUsage(validator cobra.PositionalArgs) cobra.PositionalArgs {
 	return func(cmd *cobra.Command, args []string) error {
-		err := validator(cmd, args)
-		if err != nil {
-			// Print error and usage
-			fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n\n", err)
-			_ = cmd.Usage()
+		if err := validator(cmd, args); err != nil {
+			if len(args) > 0 && cmd.HasSubCommands() {
+				cmd.SuggestionsMinimumDistance = 2
+				if suggestions := cmd.SuggestionsFor(args[0]); len(suggestions) > 0 {
+					err = fmt.Errorf("%w. Did you mean %s %s?", err, cmd.CommandPath(), suggestions[0])
+				}
+			}
+			return usageError(cmd, err)
 		}
-		return err
+		return nil
 	}
 }
 
@@ -530,58 +462,61 @@ func packageNameMapping(extCfg *dot.ExtendedConfig) bool {
 	return extCfg.Dotfile.PackageNameMapping
 }
 
-// performStartupVersionCheck performs a non-blocking version check at startup.
-func performStartupVersionCheck(currentVersion string) {
-	// Don't check if this is a dev build
-	if currentVersion == "dev" {
+// Startup notices belong on interactive stderr only, never in command data.
+func startupNotification(cmd *cobra.Command, version string, s *settings) {
+	flags := GetCLIFlags()
+	if version == "dev" || flags.quiet || flags.batch || flags.dryRun || flags.logJSON {
 		return
 	}
-
-	// Load configuration
-	configPath := getConfigFilePath()
-	loader := dot.NewConfigLoader("dot", configPath)
-	cfg, err := loader.LoadWithEnv()
-	if err != nil {
-		// If config fails to load, use defaults (which has checking disabled by default)
-		cfg = dot.DefaultExtendedConfig()
+	for c := cmd; c != nil; c = c.Parent() {
+		switch c.Name() {
+		case "upgrade", "completion", "__complete", "__completeNoDesc", "help", "config":
+			return
+		}
 	}
-
-	// Don't check if disabled
-	if !cfg.Update.CheckOnStartup {
+	diagnostics, ok := cmd.ErrOrStderr().(*os.File)
+	if !ok || !term.IsTerminal(terminal.FdInt(diagnostics.Fd())) {
 		return
 	}
-
-	// Perform check
-	configDir := filepath.Dir(configPath)
-	checker := dot.NewStartupChecker(currentVersion, cfg, configDir, os.Stdout)
-	result, err := checker.Check()
-	if err != nil {
-		return // Silent failure
+	if !s.cfg.Update.CheckOnStartup {
+		return
 	}
-	checker.ShowNotification(result)
+	format := s.cfg.Output.Format
+	if changed(cmd, "format") {
+		format, _ = cmd.Flags().GetString("format")
+	}
+	if format == "json" || format == "yaml" {
+		return
+	}
+	dot.NewStartupChecker(version, s.cfg, filepath.Dir(s.user), diagnostics).NotifyAndRefresh()
 }
 
-// performStartupVersionCheckAsync performs an async version check with timeout.
-func performStartupVersionCheckAsync(currentVersion string) {
-	// Create a context with timeout to prevent hanging
-	// Use 3 seconds to allow for DNS resolution and network latency
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	// Run check in a channel
-	done := make(chan struct{})
-	go func() {
-		performStartupVersionCheck(currentVersion)
-		close(done)
-	}()
-
-	// Wait for completion or timeout
-	select {
-	case <-done:
-		// Check completed
-		return
-	case <-ctx.Done():
-		// Timeout - silently abort
-		return
+func usageError(cmd *cobra.Command, err error) error {
+	example := map[string]string{
+		"dot manage":     "dot manage dot-vim",
+		"dot remanage":   "dot remanage dot-vim",
+		"dot unmanage":   "dot unmanage dot-vim",
+		"dot config":     "dot config list",
+		"dot config get": "dot config get output.format",
+		"dot config set": "dot config set output.format json",
+		"dot completion": "dot completion bash",
+		"dot clone":      "dot clone https://github.com/user/dotfiles",
+	}[cmd.CommandPath()]
+	if example == "" {
+		example = cmd.CommandPath() + " --help"
 	}
+	if flag, ok := strings.CutPrefix(err.Error(), "unknown flag: --"); ok {
+		choices := &cobra.Command{SuggestionsMinimumDistance: 2}
+		cmd.Flags().VisitAll(func(f *pflag.Flag) {
+			choices.AddCommand(&cobra.Command{Use: f.Name, Run: func(*cobra.Command, []string) {}})
+		})
+		if names := choices.SuggestionsFor(flag); len(names) > 0 {
+			example = cmd.CommandPath() + " --" + names[0] + " --help"
+		}
+	}
+	err = fmt.Errorf("%w\nUsage: %s\nTry %s", err, cmd.UseLine(), example)
+	if !GetCLIFlags().process {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Error: %v\n", err)
+	}
+	return err
 }

@@ -17,7 +17,7 @@ func NewDefaultIgnoreSet() *IgnoreSet {
 	set := NewIgnoreSet()
 
 	for _, glob := range DefaultIgnorePatterns() {
-		set.Add(glob)
+		set.AddFrom(glob, "defaults")
 	}
 
 	return set
@@ -25,12 +25,19 @@ func NewDefaultIgnoreSet() *IgnoreSet {
 
 // Add adds a glob pattern to the ignore set.
 func (s *IgnoreSet) Add(glob string) error {
+	return s.AddFrom(glob, "configuration")
+}
+
+// AddFrom retains the origin of a pattern for verbose plan explanations.
+func (s *IgnoreSet) AddFrom(glob, source string) error {
 	result := NewPattern(glob)
 	if result.IsErr() {
 		return result.UnwrapErr()
 	}
 
-	s.patterns = append(s.patterns, result.Unwrap())
+	pattern := result.Unwrap()
+	pattern.Source = source
+	s.patterns = append(s.patterns, pattern)
 	return nil
 }
 
@@ -47,25 +54,19 @@ func (s *IgnoreSet) AddPattern(pattern *Pattern) {
 // Patterns are processed in order, with later patterns overriding earlier ones.
 // Negation patterns (starting with !) un-ignore previously ignored files.
 func (s *IgnoreSet) ShouldIgnore(path string) bool {
-	ignored := false
+	match := s.LastMatch(path)
+	return match != nil && !match.IsNegation()
+}
 
-	// Process patterns in order
-	for _, pattern := range s.patterns {
-		// Check if pattern matches (full path or basename)
-		matches := pattern.Match(path) || pattern.MatchBasename(path)
-
-		if matches {
-			if pattern.IsNegation() {
-				// Negation pattern un-ignores
-				ignored = false
-			} else {
-				// Normal pattern ignores
-				ignored = true
-			}
+// LastMatch returns the rule that decides inclusion, including negations.
+func (s *IgnoreSet) LastMatch(path string) *Pattern {
+	for i := len(s.patterns) - 1; i >= 0; i-- {
+		pattern := s.patterns[i]
+		if pattern.Match(path) || pattern.MatchBasename(path) {
+			return pattern
 		}
 	}
-
-	return ignored
+	return nil
 }
 
 // Size returns the number of patterns in the set.
@@ -101,6 +102,7 @@ func DefaultIgnorePatterns() []string {
 		".dotbootstrap.yaml",
 
 		// Security-sensitive directories and files
+		".env", ".env.*", "dot-env", "dot-env.*",
 		".gnupg",          // GPG keyring
 		".ssh/*.pem",      // SSH private keys (PEM format)
 		".ssh/id_*",       // SSH identity files (includes .pub)

@@ -224,9 +224,9 @@ func TestCreateBackup_CreatesTimestampedFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, configContent, backupContent, "backup content should match original")
 
-	// Verify filename format: YYYYMMDD-HHMMSS-config.bak
+	// Verify filename format: timestamp and unique suffix
 	filename := filepath.Base(backupPath)
-	assert.Regexp(t, `^\d{8}-\d{6}-config\.bak$`, filename, "backup filename should match timestamp format")
+	assert.Regexp(t, `^\d{8}-\d{6}\.\d{9}-\d+-config\.bak$`, filename, "backup filename should match timestamp format")
 }
 
 func TestCleanupOldBackups_KeepsLastFive(t *testing.T) {
@@ -300,6 +300,14 @@ func TestCleanupOldBackups_HandlesFewerThanKeep(t *testing.T) {
 	entries, err := os.ReadDir(backupDir)
 	require.NoError(t, err)
 	assert.Len(t, entries, 3, "should keep all 3 backups when fewer than limit")
+}
+
+func TestCleanupOldBackupsOnlyRemovesManagedSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual-config.bak")
+	require.NoError(t, os.WriteFile(path, []byte("my backup"), 0600))
+	require.NoError(t, cleanupOldBackups(dir, 0))
+	require.FileExists(t, path)
 }
 
 func TestGenerateUpgradeHeader(t *testing.T) {

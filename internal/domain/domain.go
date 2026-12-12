@@ -2,9 +2,19 @@ package domain
 
 // Package represents a collection of configuration files to be managed.
 type Package struct {
-	Name string
-	Path PackagePath
-	Tree *Node // Optional: file tree for the package
+	Decisions  []ScanDecision
+	Placements map[string]string // target-relative path to package-relative member
+	Name       string
+	Path       PackagePath
+	Tree       *Node // Optional: file tree for the package
+}
+
+// ScanDecision explains a skipped entry or an explicit inclusion override.
+type ScanDecision struct {
+	Path    string `json:"path"`
+	Outcome string `json:"outcome"`
+	Pattern string `json:"pattern,omitempty"`
+	Source  string `json:"source,omitempty"`
 }
 
 // NodeType identifies the type of filesystem node.
@@ -169,10 +179,18 @@ func (p Plan) OperationCountForPackage(pkg string) int {
 
 // PlanMetadata contains statistics and diagnostic information about a plan.
 type PlanMetadata struct {
-	PackageCount   int            `json:"package_count"`
-	OperationCount int            `json:"operation_count"`
-	LinkCount      int            `json:"link_count"`
-	DirCount       int            `json:"dir_count"`
-	Conflicts      []ConflictInfo `json:"conflicts,omitempty"`
-	Warnings       []WarningInfo  `json:"warnings,omitempty"`
+	Decisions       []ScanDecision `json:"decisions,omitempty"`
+	RetainedBackups []string       `json:"retained_backups,omitempty"`
+	AdoptedPackages []string       `json:"adopted_packages,omitempty"`
+	ChangedPackages []string       `json:"changed_packages,omitempty"`
+	SkippedPackages []string       `json:"skipped_packages,omitempty"`
+	ContentChanges  []string       `json:"content_changes,omitempty"`
+	RepairedLinks   []string       `json:"repaired_links,omitempty"`
+	Refresh         bool           `json:"refresh,omitempty"`
+	PackageCount    int            `json:"package_count"`
+	OperationCount  int            `json:"operation_count"`
+	LinkCount       int            `json:"link_count"`
+	DirCount        int            `json:"dir_count"`
+	Conflicts       []ConflictInfo `json:"conflicts,omitempty"`
+	Warnings        []WarningInfo  `json:"warnings,omitempty"`
 }

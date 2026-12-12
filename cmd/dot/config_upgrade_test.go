@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,7 +134,7 @@ func TestConfigUpgrade_CreatesBackup(t *testing.T) {
 
 	// Verify backup filename format
 	backupName := filepath.Base(backupPath)
-	assert.Regexp(t, `^\d{8}-\d{6}-config\.bak$`, backupName)
+	assert.Regexp(t, `^\d{8}-\d{6}\.\d{9}-\d+-config\.bak$`, backupName)
 }
 
 func TestConfigUpgrade_PreservesCustomizations(t *testing.T) {
@@ -206,9 +205,6 @@ func TestConfigUpgrade_MultipleUpgrades(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, backup1)
 
-	// Sleep to ensure different timestamp
-	time.Sleep(2 * time.Second)
-
 	// Modify and upgrade again
 	loader := config.NewLoader("dot", configPath)
 	cfg2, err := loader.LoadWithEnv()
@@ -222,6 +218,11 @@ func TestConfigUpgrade_MultipleUpgrades(t *testing.T) {
 
 	// Verify both backups exist and are different
 	assert.NotEqual(t, backup1, backup2, "backup paths should be different")
+	for path, value := range map[string]string{backup1: "/test/v1", backup2: "/test/v2"} {
+		content, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Contains(t, string(content), value)
+	}
 
 	// Verify final config has latest value
 	cfg3, err := loader.LoadWithEnv()

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -168,29 +169,11 @@ func TestVersionChecker_GetLatestVersion(t *testing.T) {
 		}))
 		defer server.Close()
 
-		// Create checker with custom base URL by manipulating repository
-		vc := &VersionChecker{
-			httpClient: server.Client(),
-			repository: server.URL + "/repos/yaklabco/dot/releases", // Trick to use test server
-		}
-
-		// Parse server URL to extract host for testing
-		// We'll test the HTTP interaction directly
-		req, err := http.NewRequest("GET", server.URL+"/repos/yaklabco/dot/releases", nil)
+		vc := NewVersionChecker("yaklabco/dot")
+		vc.httpClient = fixtureClient(t, server)
+		release, err := vc.GetLatestVersion(false)
 		require.NoError(t, err)
-		req.Header.Set("Accept", "application/vnd.github.v3+json")
-		req.Header.Set("User-Agent", "dot-updater")
-
-		resp, err := vc.httpClient.Do(req)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-
-		var result []GitHubRelease
-		err = json.NewDecoder(resp.Body).Decode(&result)
-		require.NoError(t, err)
-
-		assert.Len(t, result, 1)
-		assert.Equal(t, "v1.2.3", result[0].TagName)
+		require.Equal(t, "v1.2.3", release.TagName)
 	})
 
 	t.Run("filters draft releases", func(t *testing.T) {
@@ -393,13 +376,9 @@ func TestVersionChecker_GetLatestVersion_Errors(t *testing.T) {
 		defer server.Close()
 
 		vc := NewVersionChecker("owner/repo")
-		vc.httpClient.Timeout = 100 * time.Millisecond
+		vc.httpClient = fixtureClient(t, server)
 
-		// Test with actual implementation
-		// We can't easily override the URL, so we'll test error handling indirectly
 		_, err := vc.GetLatestVersion(false)
-		// This will fail with a network error or API error, both are acceptable
-		// The important thing is it returns an error
 		assert.Error(t, err)
 	})
 
@@ -413,10 +392,8 @@ func TestVersionChecker_GetLatestVersion_Errors(t *testing.T) {
 		}))
 		defer server.Close()
 
-		// The checker will use the real GitHub API, not our mock
-		// This test verifies error handling exists
 		vc := NewVersionChecker("owner/invalid-repo-that-does-not-exist-12345")
-		vc.httpClient.Timeout = 100 * time.Millisecond
+		vc.httpClient = fixtureClient(t, server)
 
 		_, err := vc.GetLatestVersion(false)
 		assert.Error(t, err)
@@ -432,8 +409,10 @@ func TestVersionChecker_CheckForUpdate_Errors(t *testing.T) {
 	})
 
 	t.Run("network error fetching latest", func(t *testing.T) {
+		server := httptest.NewServer(http.NotFoundHandler())
+		server.Close()
 		vc := NewVersionChecker("owner/invalid-repo-xyz-123")
-		vc.httpClient.Timeout = 100 * time.Millisecond
+		vc.httpClient = fixtureClient(t, server)
 
 		_, _, err := vc.CheckForUpdate("1.0.0", false)
 		assert.Error(t, err)
@@ -555,4 +534,21 @@ func TestHTTPClientProxy(t *testing.T) {
 		require.NotNil(t, client)
 		require.NotNil(t, client.Transport)
 	})
+}
+
+// localReleaseAPI routes the production request to an isolated HTTP fixture.
+type localReleaseAPI struct{ base *url.URL }
+
+func (l localReleaseAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.URL.Scheme = l.base.Scheme
+	r.URL.Host = l.base.Host
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func fixtureClient(t *testing.T, server *httptest.Server) *http.Client {
+	t.Helper()
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	return &http.Client{Transport: localReleaseAPI{base: u}, Timeout: time.Second}
 }

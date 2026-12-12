@@ -271,10 +271,20 @@ func TestProgressTracker_IsActive(t *testing.T) {
 	assert.False(t, pt.IsActive(), "Should not be active after Stop")
 }
 
-func TestGetProgressStyle(t *testing.T) {
-	// Test removed - getProgressStyle no longer exists in lipgloss implementation
-	// Progress bar rendering is handled internally by renderTracker
-	t.Skip("getProgressStyle removed in lipgloss implementation")
+func TestRenderProgressStates(t *testing.T) {
+	pt := NewProgressTracker(ProgressConfig{Enabled: true})
+	for _, tc := range []struct {
+		progress tracker
+		want     string
+	}{
+		{tracker{total: 2, current: 1}, "50.0%"},
+		{tracker{total: 2, current: 2, done: true}, "Done"},
+		{tracker{total: 2, current: 1, errored: true}, "Failed"},
+		{tracker{total: 2, current: 3}, "100.0%"},
+		{tracker{total: 2, current: -1}, "0.0%"},
+	} {
+		assert.Contains(t, pt.renderTracker(&tc.progress), tc.want)
+	}
 }
 
 func TestProgressTracker_CompleteWorkflow(t *testing.T) {

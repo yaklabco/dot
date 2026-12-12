@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/yaklabco/dot/internal/domain"
 )
 
 // Writer handles writing configuration to files.
@@ -24,24 +22,12 @@ func NewWriter(path string) *Writer {
 
 // Write writes configuration to file.
 func (w *Writer) Write(cfg *ExtendedConfig, opts WriteOptions) error {
-	// Ensure directory exists
-	dir := filepath.Dir(w.path)
-	if err := os.MkdirAll(dir, domain.PermUserRWX); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
-	}
-
 	// Marshal config based on format
 	data, err := w.marshal(cfg, opts)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-
-	// Write to file with secure permissions
-	if err := os.WriteFile(w.path, data, domain.PermUserRW); err != nil {
-		return fmt.Errorf("write config file: %w", err)
-	}
-
-	return nil
+	return w.replace(data)
 }
 
 // WriteDefault writes default configuration with comments.
@@ -53,39 +39,11 @@ func (w *Writer) WriteDefault(opts WriteOptions) error {
 
 // Update updates specific value in configuration file.
 func (w *Writer) Update(key string, value interface{}) error {
-	// Load existing config
-	var cfg *ExtendedConfig
-	var err error
-
-	if fileExists(w.path) {
-		// Load verbatim: this config is written straight back out, and an
-		// expanded load would replace a hand-written "~" or "$VAR" with this
-		// machine's absolute path.
-		cfg, err = loadExtendedFromFileVerbatim(w.path)
-		if err != nil {
-			return fmt.Errorf("load existing config: %w", err)
-		}
-	} else {
-		// File doesn't exist, create with default
-		cfg = DefaultExtended()
-	}
-
-	// Update value
-	if err := w.setValue(cfg, key, value); err != nil {
-		return fmt.Errorf("set value: %w", err)
-	}
-
-	// Validate
-	if err := cfg.Validate(); err != nil {
+	data, err := w.edit(key, value)
+	if err != nil {
 		return err
 	}
-
-	// Write back
-	opts := WriteOptions{
-		Format:          w.DetectFormat(),
-		IncludeComments: false,
-	}
-	return w.Write(cfg, opts)
+	return w.replace(data)
 }
 
 // WriteOptions controls configuration file output.
@@ -130,339 +88,6 @@ func (w *Writer) DetectFormat() string {
 	}
 }
 
-// setValue sets a configuration value by dotted key path.
-func (w *Writer) setValue(cfg *ExtendedConfig, key string, value interface{}) error {
-	parts := strings.Split(key, ".")
-	if len(parts) < 2 {
-		return fmt.Errorf("invalid key: %s (must be section.field)", key)
-	}
-
-	section := parts[0]
-	field := parts[1]
-
-	switch section {
-	case "directories":
-		return setDirectoriesValue(&cfg.Directories, field, value)
-	case "logging":
-		return setLoggingValue(&cfg.Logging, field, value)
-	case "symlinks":
-		return setSymlinksValue(&cfg.Symlinks, field, value)
-	case "ignore":
-		return setIgnoreValue(&cfg.Ignore, field, value)
-	case "dotfile":
-		return setDotfileValue(&cfg.Dotfile, field, value)
-	case "output":
-		return setOutputValue(&cfg.Output, field, value)
-	case "operations":
-		return setOperationsValue(&cfg.Operations, field, value)
-	case "packages":
-		return setPackagesValue(&cfg.Packages, field, value)
-	case "doctor":
-		return setDoctorValue(&cfg.Doctor, field, value)
-	case "experimental":
-		return setExperimentalValue(&cfg.Experimental, field, value)
-	default:
-		return fmt.Errorf("unknown section: %s", section)
-	}
-}
-
-func setDirectoriesValue(cfg *DirectoriesConfig, field string, value interface{}) error {
-	str, ok := value.(string)
-	if !ok {
-		return fmt.Errorf("directories.%s: value must be string", field)
-	}
-
-	switch field {
-	case "package":
-		cfg.Package = str
-	case "target":
-		cfg.Target = str
-	case "manifest":
-		cfg.Manifest = str
-	default:
-		return fmt.Errorf("unknown field: directories.%s", field)
-	}
-
-	return nil
-}
-
-func setLoggingValue(cfg *LoggingConfig, field string, value interface{}) error {
-	switch field {
-	case "level", "format", "destination", "file":
-		str, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("logging.%s: value must be string", field)
-		}
-
-		switch field {
-		case "level":
-			cfg.Level = str
-		case "format":
-			cfg.Format = str
-		case "destination":
-			cfg.Destination = str
-		case "file":
-			cfg.File = str
-		}
-	default:
-		return fmt.Errorf("unknown field: logging.%s", field)
-	}
-
-	return nil
-}
-
-func setSymlinksValue(cfg *SymlinksConfig, field string, value interface{}) error {
-	switch field {
-	case "mode", "backup_suffix", "backup_dir":
-		str, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("symlinks.%s: value must be string", field)
-		}
-
-		switch field {
-		case "mode":
-			cfg.Mode = str
-		case "backup_suffix":
-			cfg.BackupSuffix = str
-		case "backup_dir":
-			cfg.BackupDir = str
-		}
-
-	case "folding", "overwrite", "backup":
-		b, err := toBool(value, "symlinks."+field)
-		if err != nil {
-			return err
-		}
-
-		switch field {
-		case "folding":
-			cfg.Folding = b
-		case "overwrite":
-			cfg.Overwrite = b
-		case "backup":
-			cfg.Backup = b
-		}
-
-	default:
-		return fmt.Errorf("unknown field: symlinks.%s", field)
-	}
-
-	return nil
-}
-
-func setIgnoreValue(cfg *IgnoreConfig, field string, value interface{}) error {
-	switch field {
-	case "use_defaults":
-		b, err := toBool(value, "ignore."+field)
-		if err != nil {
-			return err
-		}
-		cfg.UseDefaults = b
-
-	case "patterns", "overrides":
-		// Accept both []string and string
-		var arr []string
-		switch v := value.(type) {
-		case []string:
-			arr = v
-		case string:
-			// Split comma-separated string
-			arr = strings.Split(v, ",")
-			for i := range arr {
-				arr[i] = strings.TrimSpace(arr[i])
-			}
-		default:
-			return fmt.Errorf("ignore.%s: value must be []string or string", field)
-		}
-
-		switch field {
-		case "patterns":
-			cfg.Patterns = arr
-		case "overrides":
-			cfg.Overrides = arr
-		}
-
-	default:
-		return fmt.Errorf("unknown field: ignore.%s", field)
-	}
-
-	return nil
-}
-
-func setDotfileValue(cfg *DotfileConfig, field string, value interface{}) error {
-	switch field {
-	case "translate", "package_name_mapping":
-		b, err := toBool(value, "dotfile."+field)
-		if err != nil {
-			return err
-		}
-		switch field {
-		case "translate":
-			cfg.Translate = b
-		case "package_name_mapping":
-			cfg.PackageNameMapping = b
-		}
-
-	case "prefix":
-		str, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("dotfile.%s: value must be string", field)
-		}
-		cfg.Prefix = str
-
-	default:
-		return fmt.Errorf("unknown field: dotfile.%s", field)
-	}
-
-	return nil
-}
-
-func setOutputValue(cfg *OutputConfig, field string, value interface{}) error {
-	switch field {
-	case "format", "color":
-		str, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("output.%s: value must be string", field)
-		}
-
-		switch field {
-		case "format":
-			cfg.Format = str
-		case "color":
-			cfg.Color = str
-		}
-
-	case "progress":
-		b, err := toBool(value, "output."+field)
-		if err != nil {
-			return err
-		}
-		cfg.Progress = b
-
-	case "verbosity", "width":
-		i, err := toInt(value, "output."+field)
-		if err != nil {
-			return err
-		}
-
-		switch field {
-		case "verbosity":
-			cfg.Verbosity = i
-		case "width":
-			cfg.Width = i
-		}
-
-	default:
-		return fmt.Errorf("unknown field: output.%s", field)
-	}
-
-	return nil
-}
-
-func setOperationsValue(cfg *OperationsConfig, field string, value interface{}) error {
-	switch field {
-	case "dry_run", "atomic":
-		b, err := toBool(value, "operations."+field)
-		if err != nil {
-			return err
-		}
-
-		switch field {
-		case "dry_run":
-			cfg.DryRun = b
-		case "atomic":
-			cfg.Atomic = b
-		}
-
-	case "max_parallel":
-		i, err := toInt(value, "operations."+field)
-		if err != nil {
-			return err
-		}
-		cfg.MaxParallel = i
-
-	default:
-		return fmt.Errorf("unknown field: operations.%s", field)
-	}
-
-	return nil
-}
-
-func setPackagesValue(cfg *PackagesConfig, field string, value interface{}) error {
-	switch field {
-	case "sort_by":
-		str, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("packages.%s: value must be string", field)
-		}
-		cfg.SortBy = str
-
-	case "auto_discover", "validate_names":
-		b, err := toBool(value, "packages."+field)
-		if err != nil {
-			return err
-		}
-
-		switch field {
-		case "auto_discover":
-			cfg.AutoDiscover = b
-		case "validate_names":
-			cfg.ValidateNames = b
-		}
-
-	default:
-		return fmt.Errorf("unknown field: packages.%s", field)
-	}
-
-	return nil
-}
-
-func setDoctorValue(cfg *DoctorConfig, field string, value interface{}) error {
-	var target *bool
-	switch field {
-	case "auto_fix":
-		target = &cfg.AutoFix
-	case "check_manifest":
-		target = &cfg.CheckManifest
-	case "check_broken_links":
-		target = &cfg.CheckBrokenLinks
-	case "check_orphaned":
-		target = &cfg.CheckOrphaned
-	case "check_permissions":
-		target = &cfg.CheckPermissions
-	default:
-		return fmt.Errorf("unknown field: doctor.%s", field)
-	}
-
-	b, err := toBool(value, "doctor."+field)
-	if err != nil {
-		return err
-	}
-	*target = b
-
-	return nil
-}
-
-func setExperimentalValue(cfg *ExperimentalConfig, field string, value interface{}) error {
-	var target *bool
-	switch field {
-	case "parallel":
-		target = &cfg.Parallel
-	case "profiling":
-		target = &cfg.Profiling
-	default:
-		return fmt.Errorf("unknown field: experimental.%s", field)
-	}
-
-	b, err := toBool(value, "experimental."+field)
-	if err != nil {
-		return err
-	}
-	*target = b
-
-	return nil
-}
-
 // WriteConfigWithHeader writes configuration with a custom header comment.
 func WriteConfigWithHeader(path string, cfg *ExtendedConfig, header string) error {
 	writer := NewWriter(path)
@@ -479,22 +104,10 @@ func WriteConfigWithHeader(path string, cfg *ExtendedConfig, header string) erro
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	// Prepend header
-	finalData := []byte(header)
-	finalData = append(finalData, data...)
-
-	// Ensure directory exists
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, domain.PermUserRWX); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
+	if opts.Format != "json" {
+		data = append([]byte(header), data...)
 	}
-
-	// Write to file with secure permissions
-	if err := os.WriteFile(path, finalData, domain.PermUserRW); err != nil {
-		return fmt.Errorf("write config file: %w", err)
-	}
-
-	return nil
+	return writer.replace(data)
 }
 
 // toBool converts a value to bool, accepting both bool and string "true"/"false".
@@ -538,4 +151,10 @@ func toInt(value interface{}, fieldName string) (int, error) {
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// ValidateUpdate prepares a single-key edit without creating any files.
+func (w *Writer) ValidateUpdate(key string, value any) error {
+	_, err := w.edit(key, value)
+	return err
 }

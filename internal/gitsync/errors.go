@@ -30,15 +30,23 @@ func (e ErrNotRepository) Error() string {
 // ErrRebaseConflict reports that `git pull --rebase` stopped with conflicts.
 // Paths lists the conflicted files relative to the repository root.
 type ErrRebaseConflict struct {
-	Dir    string
-	Paths  []string
-	Output string
+	Dir      string
+	Paths    []string
+	Rebasing bool
+	Output   string
 	// Err is the failing git invocation, kept so callers can inspect it.
 	Err error
 }
 
 func (e ErrRebaseConflict) Error() string {
-	return fmt.Sprintf("rebase stopped with conflicts in %s: %s", e.Dir, strings.Join(e.Paths, ", "))
+	var steps []string
+	if len(e.Paths) > 0 {
+		steps = append(steps, "resolve "+strings.Join(e.Paths, ", ")+" and stage each resolution with git add or git rm")
+	}
+	if e.Rebasing {
+		steps = append(steps, "finish with git rebase --continue or cancel with git rebase --abort")
+	}
+	return fmt.Sprintf("unfinished Git operation in %s. %s. Retry dot sync only after Git is ready", e.Dir, strings.Join(steps, ". Then "))
 }
 
 func (e ErrRebaseConflict) Unwrap() error {

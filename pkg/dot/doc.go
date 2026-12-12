@@ -109,7 +109,7 @@
 //   - Tracer: Distributed tracing (optional, defaults to noop)
 //   - Metrics: Metrics collection (optional, defaults to noop)
 //   - LinkMode: Relative or absolute symlinks (default: relative)
-//   - Folding: Enable directory folding (default: true)
+//   - Folding: Deprecated compatibility field. The planner creates individual links.
 //   - DryRun: Preview mode (default: false)
 //   - Verbosity: Logging level (default: 0)
 //   - BackupDir: Location for backup files (default: <TargetDir>/.dot-backup)

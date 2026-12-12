@@ -2,9 +2,9 @@ package dot
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sort"
 
 	"github.com/yaklabco/dot/internal/bootstrap"
 	"github.com/yaklabco/dot/internal/manifest"
@@ -16,6 +16,7 @@ type BootstrapService struct {
 	logger     Logger
 	packageDir string
 	targetDir  string
+	store      manifest.ManifestStore
 }
 
 // newBootstrapService creates a new bootstrap service.
@@ -24,12 +25,14 @@ func newBootstrapService(
 	logger Logger,
 	packageDir string,
 	targetDir string,
+	store manifest.ManifestStore,
 ) *BootstrapService {
 	return &BootstrapService{
 		fs:         fs,
 		logger:     logger,
 		packageDir: packageDir,
 		targetDir:  targetDir,
+		store:      store,
 	}
 }
 
@@ -90,6 +93,9 @@ func (s *BootstrapService) GenerateBootstrap(ctx context.Context, opts GenerateB
 	// Read manifest to find installed packages
 	installed, err := s.getInstalledPackages(ctx)
 	if err != nil {
+		if opts.FromManifest {
+			return BootstrapResult{}, fmt.Errorf("load active manifest: %w", err)
+		}
 		s.logger.Warn(ctx, "failed to read manifest", "error", err)
 		// Continue with empty installed list
 		installed = []string{}
@@ -156,44 +162,25 @@ func (s *BootstrapService) WriteBootstrap(ctx context.Context, data []byte, outp
 
 // getInstalledPackages retrieves the list of installed packages from manifest.
 func (s *BootstrapService) getInstalledPackages(ctx context.Context) ([]string, error) {
-	// Read manifest file
-	manifestPath := filepath.Join(s.targetDir, ".dot-manifest.json")
-	if !s.fs.Exists(ctx, manifestPath) {
-		return []string{}, nil // No manifest is okay
+	target := NewTargetPath(s.targetDir)
+	if target.IsErr() {
+		return nil, target.UnwrapErr()
 	}
-
-	data, err := s.fs.ReadFile(ctx, manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("read manifest file: %w", err)
+	result := s.store.Load(ctx, target.Unwrap())
+	if result.IsErr() {
+		return nil, result.UnwrapErr()
 	}
-
-	var m manifest.Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("parse manifest JSON: %w", err)
-	}
-
+	m := result.Unwrap()
 	installedPackages := make([]string, 0, len(m.Packages))
 	for _, pkg := range m.Packages {
 		installedPackages = append(installedPackages, pkg.Name)
 	}
 
+	sort.Strings(installedPackages)
 	return installedPackages, nil
 }
 
 // discoverPackages discovers package directories in the package directory.
 func (s *BootstrapService) discoverPackages(ctx context.Context) ([]string, error) {
-	entries, err := s.fs.ReadDir(ctx, s.packageDir)
-	if err != nil {
-		return nil, fmt.Errorf("read packageDir: %w", err)
-	}
-
-	packages := make([]string, 0)
-	for _, entry := range entries {
-		// Only include directories, skip files and hidden directories
-		if entry.IsDir() && !isHiddenFile(entry.Name()) {
-			packages = append(packages, entry.Name())
-		}
-	}
-
-	return packages, nil
+	return discoverPackages(ctx, s.fs, s.packageDir)
 }

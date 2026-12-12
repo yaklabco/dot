@@ -5,6 +5,7 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"path/filepath"
 
 	"github.com/yaklabco/dot/internal/domain"
 )
@@ -15,6 +16,14 @@ type OSFilesystem struct{}
 // NewOSFilesystem creates a new OS filesystem adapter.
 func NewOSFilesystem() *OSFilesystem {
 	return &OSFilesystem{}
+}
+
+// Chmod restores an exact permission mode after creation under a umask.
+func (f *OSFilesystem) Chmod(ctx context.Context, name string, mode os.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Chmod(name, mode.Perm())
 }
 
 // Stat returns file information.
@@ -173,4 +182,14 @@ func WrapFileInfo(info fs.FileInfo) domain.FileInfo {
 // Since domain.DirEntry is now a type alias for fs.DirEntry, this simply returns the input.
 func WrapDirEntry(entry fs.DirEntry) domain.DirEntry {
 	return entry
+}
+
+// LinkParent returns the physical directory used by the kernel to interpret a
+// relative symlink. Leave the final component untouched, even for broken links.
+func (f *OSFilesystem) LinkParent(path string) string {
+	dir := filepath.Dir(path)
+	if physical, err := filepath.EvalSymlinks(dir); err == nil {
+		return physical
+	}
+	return dir
 }

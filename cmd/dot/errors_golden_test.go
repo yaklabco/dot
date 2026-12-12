@@ -105,15 +105,11 @@ func TestErrorScenarios_Golden(t *testing.T) {
 		{
 			name:        "status_no_packages_installed",
 			args:        []string{"status"},
-			expectError: false, // Not an error, but empty state
+			expectError: false,
 			setupFunc: func(t *testing.T) func() {
-				// TODO: Fix non-deterministic timestamps in test data
-				// This test has flaky timestamps due to packages being created at different times
-				// Skip for now - tracked in issue
-				t.Skip("Skipping due to non-deterministic timestamps - needs test data refactor")
-				tmpDir := t.TempDir()
-				os.Setenv("HOME", tmpDir)
-				return func() { os.Unsetenv("HOME") }
+				h := newInteractionHome(t)
+				t.Chdir(h.source)
+				return func() {}
 			},
 		},
 
@@ -121,16 +117,8 @@ func TestErrorScenarios_Golden(t *testing.T) {
 		{
 			name:        "list_invalid_sort",
 			args:        []string{"list", "--sort", "invalid"},
-			expectError: false, // List command may accept any sort value
-			setupFunc: func(t *testing.T) func() {
-				// TODO: Fix non-deterministic timestamps in test data
-				// This test has flaky timestamps due to packages being created at different times
-				// Skip for now - tracked in issue
-				t.Skip("Skipping due to non-deterministic timestamps - needs test data refactor")
-				tmpDir := t.TempDir()
-				os.Setenv("HOME", tmpDir)
-				return func() { os.Unsetenv("HOME") }
-			},
+			expectError: true,
+			setupFunc:   func(t *testing.T) func() { newInteractionHome(t); return func() {} },
 		},
 		{
 			name:        "list_invalid_format",
@@ -157,8 +145,7 @@ func TestErrorScenarios_Golden(t *testing.T) {
 			args:        []string{"adopt", "file1", "file2"},
 			expectError: true,
 			setupFunc: func(t *testing.T) func() {
-				// Simple test - just pass non-existent relative paths
-				// This will trigger the error we want to test
+				newInteractionHome(t)
 				return func() {}
 			},
 		},
@@ -244,7 +231,7 @@ func TestErrorScenarios_Golden(t *testing.T) {
 		{
 			name:        "help_invalid_command",
 			args:        []string{"help", "nonexistent-command"},
-			expectError: false, // help command shows general help for unknown commands
+			expectError: true,
 			setupFunc:   func(t *testing.T) func() { return func() {} },
 		},
 
@@ -399,9 +386,12 @@ func TestErrorMessages_Format(t *testing.T) {
 			rootCmd.SetArgs(tt.args)
 
 			ctx := context.Background()
-			_, _ = executeCommand(ctx, rootCmd)
-
+			_, err := executeCommand(ctx, rootCmd)
+			require.Error(t, err)
 			output := stdout.String() + stderr.String()
+			if output == "" {
+				output = "Error: " + err.Error()
+			}
 
 			for _, pattern := range tt.expectPatterns {
 				require.Contains(t, output, pattern, "expected pattern %q in output", pattern)

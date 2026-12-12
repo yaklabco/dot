@@ -1,2 +1,3 @@
 ✓ Adopted test-adopt-file.txt into testpkg
+Restore this package with dot unmanage testpkg --dir <TMPDIR> --target <TMPDIR>
 

@@ -900,7 +900,16 @@ func TestCloneService_Clone_NoPackagesSelected(t *testing.T) {
 }
 
 func TestCloneService_GetCommitSHA(t *testing.T) {
-	t.Skip("getCommitSHA requires git repository - tested in integration tests")
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(dir+"/.git/refs/heads", 0700))
+	sha := strings.Repeat("a1", 20)
+	require.NoError(t, os.WriteFile(dir+"/.git/refs/heads/main", []byte(sha+"\n"), 0600))
+	for _, head := range []string{"ref: refs/heads/main\n", sha + "\n"} {
+		require.NoError(t, os.WriteFile(dir+"/.git/HEAD", []byte(head), 0600))
+		got, err := getCommitSHA(dir)
+		require.NoError(t, err)
+		assert.Equal(t, sha, got)
+	}
 }
 
 func TestGetCurrentBranch(t *testing.T) {

@@ -3,8 +3,9 @@ package renderer
 import (
 	"fmt"
 	"io"
-	"sort"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/yaklabco/dot/internal/cli/pretty"
 	"github.com/yaklabco/dot/internal/domain"
@@ -33,11 +34,6 @@ func (r *TableRenderer) RenderStatus(w io.Writer, status dot.Status) error {
 		return nil
 	}
 
-	// Sort packages by name for consistent output
-	sort.Slice(status.Packages, func(i, j int) bool {
-		return status.Packages[i].Name < status.Packages[j].Name
-	})
-
 	// Calculate statistics
 	healthyCount := 0
 	unhealthyCount := 0
@@ -58,7 +54,7 @@ func (r *TableRenderer) RenderStatus(w io.Writer, status dot.Status) error {
 	table := pretty.NewTableWriter(pretty.StyleLight, pretty.TableConfig{
 		ColorEnabled: r.colorize,
 		AutoWrap:     true,
-		MaxWidth:     0, // Auto-detect terminal width
+		MaxWidth:     r.width,
 	})
 
 	// Set header
@@ -74,7 +70,7 @@ func (r *TableRenderer) RenderStatus(w io.Writer, status dot.Status) error {
 			healthSymbol,
 			pkg.Name,
 			fmt.Sprintf("%d", pkg.LinkCount),
-			formatDuration(pkg.InstalledAt),
+			formatInstallation(pkg),
 		)
 	}
 
@@ -113,7 +109,7 @@ func (r *TableRenderer) renderStatusSimple(w io.Writer, status dot.Status) error
 			healthSymbol,
 			pkg.Name,
 			fmt.Sprintf("%d", pkg.LinkCount),
-			formatDuration(pkg.InstalledAt),
+			formatInstallation(pkg),
 		}
 		rows = append(rows, row)
 	}
@@ -145,14 +141,23 @@ func (r *TableRenderer) renderTableSimple(w io.Writer, headers []string, rows []
 	// Calculate column widths
 	widths := make([]int, len(headers))
 	for i, h := range headers {
-		widths[i] = len(h)
+		widths[i] = ansi.StringWidth(h)
 	}
 	for _, row := range rows {
 		for i, cell := range row {
-			if i < len(widths) && len(cell) > widths[i] {
-				widths[i] = len(cell)
+			if i < len(widths) && ansi.StringWidth(cell) > widths[i] {
+				widths[i] = ansi.StringWidth(cell)
 			}
 		}
+	}
+
+	total := 2
+	for _, width := range widths {
+		total += width + 2
+	}
+	if r.width > 0 && total > r.width {
+		_, err := fmt.Fprintln(w, pretty.StackedRows(headers, rows, r.width))
+		return err
 	}
 
 	// Render header
@@ -171,11 +176,11 @@ func (r *TableRenderer) renderTableSimple(w io.Writer, headers []string, rows []
 func (r *TableRenderer) renderRowSimple(w io.Writer, cells []string, widths []int, header bool) {
 	parts := make([]string, len(cells))
 	for i, cell := range cells {
-		width := widths[i]
+		padded := cell + strings.Repeat(" ", max(0, widths[i]-ansi.StringWidth(cell)))
 		if header && r.colorize {
-			parts[i] = fmt.Sprintf("%s%-*s%s", r.scheme.Info, width, cell, r.resetColor())
+			parts[i] = r.scheme.Info + padded + r.resetColor()
 		} else {
-			parts[i] = fmt.Sprintf("%-*s", width, cell)
+			parts[i] = padded
 		}
 	}
 	fmt.Fprintf(w, "  %s  \n", strings.Join(parts, "  "))
@@ -224,7 +229,7 @@ func (r *TableRenderer) RenderDiagnostics(w io.Writer, report dot.DiagnosticRepo
 	table := pretty.NewTableWriter(pretty.StyleLight, pretty.TableConfig{
 		ColorEnabled: r.colorize,
 		AutoWrap:     true,
-		MaxWidth:     0, // Auto-detect terminal width
+		MaxWidth:     r.width,
 	})
 
 	// Set header
@@ -253,9 +258,6 @@ func (r *TableRenderer) renderDiagnosticsSimple(w io.Writer, issues []dot.Issue)
 
 	for i, issue := range issues {
 		pathDisplay := issue.Path
-		if len(pathDisplay) > 30 {
-			pathDisplay = pathDisplay[:27] + "..."
-		}
 
 		rows = append(rows, []string{
 			fmt.Sprintf("%d", i+1),
@@ -348,7 +350,7 @@ func (r *TableRenderer) RenderPlan(w io.Writer, plan domain.Plan) error {
 		table := pretty.NewTableWriter(pretty.StyleLight, pretty.TableConfig{
 			ColorEnabled: r.colorize,
 			AutoWrap:     true,
-			MaxWidth:     0, // Auto-detect terminal width
+			MaxWidth:     r.width,
 		})
 
 		// Set header
@@ -414,11 +416,7 @@ func (r *TableRenderer) renderPlanSimple(w io.Writer, operations []domain.Operat
 	for i, op := range operations {
 		display := formatOperationForTable(op)
 
-		// Truncate details if too long
 		details := display.Details
-		if len(details) > 60 {
-			details = details[:57] + "..."
-		}
 
 		rows = append(rows, []string{
 			fmt.Sprintf("%d", i+1),

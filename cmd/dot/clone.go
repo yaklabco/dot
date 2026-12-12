@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/yaklabco/dot/internal/cli/output"
+	"github.com/yaklabco/dot/internal/adapters"
+	"github.com/yaklabco/dot/internal/cli/shellquote"
+	"github.com/yaklabco/dot/internal/cli/terminal"
+	"github.com/yaklabco/dot/internal/config"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -82,8 +87,10 @@ Examples:
   # Clone to specific directory (overrides default)
   dot clone --dir ~/packages https://github.com/user/dotfiles
 
-  # Overwrite existing package directory
-  dot clone --force https://github.com/user/dotfiles
+  # Inspect before installing. Resume reuses the checkout with local edits.
+  dot clone --checkout-only https://github.com/user/dotfiles
+  dot clone --resume --dry-run https://github.com/user/dotfiles
+  dot clone --resume --save https://github.com/user/dotfiles
 
   # Clone via SSH
   dot clone git@github.com:user/dotfiles.git`,
@@ -98,7 +105,11 @@ Examples:
 
 	cmd.Flags().StringVar(&cloneProfile, "profile", "", "installation profile from bootstrap config")
 	cmd.Flags().BoolVar(&cloneInteractive, "interactive", false, "interactively select packages")
-	cmd.Flags().BoolVar(&cloneForce, "force", false, "overwrite package directory if exists")
+	cmd.Flags().BoolVar(&cloneForce, "force", false, "resume only a matching checkout (prefer --resume)")
+	cmd.Flags().Bool("resume", false, "install from a matching local checkout without fetching")
+	cmd.Flags().Bool("checkout-only", false, "clone without installing packages")
+	cmd.Flags().Bool("save", false, "save the destination to user settings after success")
+	cmd.Flags().Bool("allow-overwrite", false, "honor overwrite conflict policies that replace local files")
 	cmd.Flags().StringVar(&cloneBranch, "branch", "", "branch to clone (defaults to repository default)")
 
 	// Add bootstrap subcommand
@@ -110,67 +121,120 @@ Examples:
 // runClone handles the clone command execution.
 func runClone(cmd *cobra.Command, args []string, profile string, interactive bool, force bool, branch string) error {
 	repoURL := args[0]
-
-	// Check if --dir flag was explicitly provided
-	dirFlag := cmd.Flags().Lookup("dir")
-	dirExplicitlySet := dirFlag != nil && dirFlag.Changed
-
-	// If --dir was NOT explicitly set, derive directory from repo URL
-	// This makes dot clone behave like git clone
-	if !dirExplicitlySet {
-		repoName := extractRepoName(repoURL)
-		cwd, err := os.Getwd()
-		if err != nil {
-			return formatError(fmt.Errorf("get current directory: %w", err))
-		}
-		// Override the CLI flags packageDir with repo-based directory in current working directory
-		GetCLIFlags().packageDir = filepath.Join(cwd, repoName)
-	}
-
-	// Build config (will use the modified packageDir if set above)
-	cfg, err := buildConfigWithCmd(cmd)
+	cfg, err := cloneConfig(cmd, repoURL)
 	if err != nil {
 		return formatError(err)
 	}
-
-	// Create client
-	client, err := dot.NewClient(cfg)
-	if err != nil {
-		return formatError(err)
-	}
-
-	// Get context
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	// Build clone options
-	opts := dot.CloneOptions{
-		Profile:     profile,
-		Interactive: interactive,
-		Force:       force,
-		Branch:      branch,
+	cfg.Stdout = cmd.OutOrStdout()
+	input, closeInput := terminal.InterruptibleInput(ctx, cmd.InOrStdin())
+	defer closeInput()
+	cfg.Stdin = input
+	client, err := dot.NewClient(cfg)
+	if err != nil {
+		return formatError(err)
 	}
-
-	// Execute clone
-	if err := client.Clone(ctx, repoURL, opts); err != nil {
+	opts := cloneOptions(cmd, cfg, profile, interactive, force, branch)
+	result, err := client.CloneWithResult(ctx, repoURL, opts)
+	retry := cloneRetryCommand(cfg, repoURL, branch)
+	if err != nil {
+		var populated dot.ErrPackageDirNotEmpty
+		if errors.As(err, &populated) && adapters.CheckCheckout(cfg.PackageDir, repoURL, branch) == nil {
+			return fmt.Errorf("%w. Matching checkout found. Resume with %s", err, retry)
+		}
+		if result.Checkout {
+			return fmt.Errorf("%w\nCheckout retained in %s. Review selection before resuming with %s", formatCloneError(err), cfg.PackageDir, retry)
+		}
 		return formatCloneError(err)
 	}
+	if cfg.DryRun {
+		return nil
+	}
+	if !cfg.Quiet && !cfg.Batch {
+		reportClone(cmd, cfg, result, retry)
+	}
+	return saveCloneDirectory(cmd, cfg, result)
+}
 
-	// Print success message
-	colorize := shouldUseColor()
-	formatter := output.NewFormatter(cmd.OutOrStdout(), colorize)
-	formatter.SuccessSimple(fmt.Sprintf("Cloned repository to %s", cfg.PackageDir))
+func cloneConfig(cmd *cobra.Command, repoURL string) (dot.Config, error) {
+	flags := *GetCLIFlags()
+	if !changed(cmd, "dir") {
+		name := extractRepoName(repoURL)
+		if name == "" || name == "." || name == ".." {
+			return dot.Config{}, errors.New("cannot derive a checkout directory, specify --dir")
+		}
+		dest, err := filepath.Abs(name)
+		if err != nil {
+			return dot.Config{}, err
+		}
+		flags.packageDir = dest
+	}
+	return buildConfigWithFlags(&flags, cmd)
+}
+func cloneOptions(cmd *cobra.Command, cfg dot.Config, profile string, interactive, force bool, branch string) dot.CloneOptions {
+	resume, _ := cmd.Flags().GetBool("resume")
+	checkoutOnly, _ := cmd.Flags().GetBool("checkout-only")
 
+	allowOverwrite, _ := cmd.Flags().GetBool("allow-overwrite")
+	if force {
+		if files, err := os.ReadDir(cfg.PackageDir); err == nil && len(files) > 0 {
+			resume = true
+		}
+	}
+	return dot.CloneOptions{Profile: profile, Interactive: interactive, Branch: branch, Resume: resume, CheckoutOnly: checkoutOnly, AllowOverwrite: allowOverwrite}
+}
+func reportClone(cmd *cobra.Command, cfg dot.Config, result dot.CloneResult, retry string) {
+	if result.Installed == 0 {
+		cmd.Printf("Checkout retained in %s. Installed 0 packages. Resume with %s\n", cfg.PackageDir, retry)
+	} else {
+		cmd.Printf("Installed %s from %s", formatCount(result.Installed, "package", "packages"), cfg.PackageDir)
+		if result.Profile != "" {
+			cmd.Printf(" (profile %q)", result.Profile)
+		}
+		cmd.Println()
+		cmd.Printf("Next: %s\n", shellquote.Join("dot", "--dir", cfg.PackageDir, "--target", cfg.TargetDir, "list"))
+	}
+}
+func saveCloneDirectory(cmd *cobra.Command, cfg dot.Config, result dot.CloneResult) error {
+	save, _ := cmd.Flags().GetBool("save")
+	if !cmd.Flags().Changed("save") && !cfg.Batch && !cfg.Quiet && result.Installed > 0 && terminal.IsInteractive() {
+		cmd.Printf("Save %s as your default package directory? [y/N] ", cfg.PackageDir)
+		response, err := bufio.NewReader(cfg.Stdin).ReadString('\n')
+		if err == nil {
+			answer := strings.TrimSpace(response)
+			save = strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+		}
+	}
+	if save {
+		if err := config.NewWriter(getConfigFilePath()).Update("directories.package", cfg.PackageDir); err != nil {
+			return fmt.Errorf("checkout complete, could not save default directory: %w", err)
+		}
+		if !cfg.Quiet && !cfg.Batch {
+			cmd.Printf("Saved package directory in %s\n", getConfigFilePath())
+		}
+	}
 	return nil
+}
+
+func cloneRetryCommand(cfg dot.Config, repoURL, branch string) string {
+	if u, err := url.Parse(repoURL); err == nil && u.Scheme != "" && (u.User != nil || u.RawQuery != "") {
+		repoURL = "<original-repository-url>"
+	}
+	args := []string{"dot", "clone", "--dir", cfg.PackageDir, "--target", cfg.TargetDir, "--resume", "--dry-run"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
+	return shellquote.Join(append(args, repoURL)...)
 }
 
 // formatCloneError formats clone-specific errors with helpful messages.
 func formatCloneError(err error) error {
 	var packageDirNotEmpty dot.ErrPackageDirNotEmpty
 	if errors.As(err, &packageDirNotEmpty) {
-		return fmt.Errorf("%w\n\nUse --force to overwrite the existing directory", packageDirNotEmpty)
+		return fmt.Errorf("%w\n\nChoose an empty --dir. --force cannot replace unrelated files", packageDirNotEmpty)
 	}
 
 	var bootstrapNotFound dot.ErrBootstrapNotFound
@@ -195,7 +259,7 @@ func formatCloneError(err error) error {
 
 	var profileNotFound dot.ErrProfileNotFound
 	if errors.As(err, &profileNotFound) {
-		return fmt.Errorf("%w\n\nCheck available profiles in .dotbootstrap.yaml", profileNotFound)
+		return fmt.Errorf("%w\n\nCheck profiles in .dotbootstrap.yaml. Without a bootstrap file, omit --profile to select all discovered packages in --batch", profileNotFound)
 	}
 
 	// Cloned repositories can carry packages that overlap; those collisions

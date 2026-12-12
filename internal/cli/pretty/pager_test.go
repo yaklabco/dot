@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -339,7 +341,7 @@ func TestPager_clearStatusLine(t *testing.T) {
 	output := buf.String()
 	// Should contain ANSI escape codes for cursor movement and clearing
 	assert.Contains(t, output, "\r")      // Carriage return
-	assert.Contains(t, output, "\033[2A") // Move cursor up 2 lines
+	assert.Contains(t, output, "\033[1A") // Keep the last line of content intact
 	assert.Contains(t, output, "\033[J")  // Clear from cursor to end of screen
 }
 
@@ -387,4 +389,18 @@ func TestPager_pageInteractive(t *testing.T) {
 	assert.Contains(t, output, "Line 3")
 	// Should not show status line when all content fits
 	assert.NotContains(t, output, "Space/Enter")
+}
+
+func TestPagerFitsRenderedRows(t *testing.T) {
+	var buf bytes.Buffer
+	p := NewPager(PagerConfig{PageSize: 6, Output: &buf, Width: 42})
+	lines := p.rows("title\n\x1b[34m" + strings.Repeat("界", 63) + "\x1b[0m\nend\n")
+	require.Len(t, lines, 5)
+	for _, line := range lines {
+		assert.LessOrEqual(t, lipgloss.Width(line), 42)
+	}
+	p.showStatusLine(0, 6, 34)
+	hint := strings.TrimSpace(buf.String())
+	assert.Contains(t, hint, "q")
+	assert.LessOrEqual(t, lipgloss.Width(hint), 42)
 }

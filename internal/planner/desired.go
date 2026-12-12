@@ -65,19 +65,48 @@ func ComputeDesiredState(packages []domain.Package, target domain.TargetPath, pa
 		doTranslate = translate[0]
 	}
 
+	prefix := "dot-"
+	if !doTranslate {
+		prefix = ""
+	}
+	return DesiredWithPrefix(packages, target, packageNameMapping, prefix)
+}
+
+// DesiredWithPrefix maps package members with the selected dotfile prefix.
+// An empty prefix leaves names unchanged.
+func DesiredWithPrefix(packages []domain.Package, target domain.TargetPath, packageNameMapping bool, prefix string) domain.Result[DesiredState] {
 	state := DesiredState{
 		Links: make(map[string]LinkSpec),
 		Dirs:  make(map[string]DirSpec),
 	}
 
 	for _, pkg := range packages {
+		if pkg.Placements != nil {
+			for link, member := range pkg.Placements {
+				if !filepath.IsLocal(link) || link == "." || !filepath.IsLocal(member) {
+					return domain.Err[DesiredState](fmt.Errorf("invalid placement for package %q", pkg.Name))
+				}
+				path := target.Join(link)
+				source := domain.NewFilePath(filepath.Join(pkg.Path.String(), member))
+				if source.IsErr() {
+					return domain.Err[DesiredState](source.UnwrapErr())
+				}
+				if err := claimLinkTarget(&state, path, source.Unwrap(), pkg.Name); err != nil {
+					return domain.Err[DesiredState](err)
+				}
+				if err := addParentDirs(path, target, pkg.Name, &state); err != nil {
+					return domain.Err[DesiredState](err)
+				}
+			}
+			continue
+		}
 		// Skip packages without trees
 		if pkg.Tree == nil {
 			continue
 		}
 
 		// Process all files in the package tree
-		if err := processPackageTree(pkg, target, packageNameMapping, doTranslate, &state); err != nil {
+		if err := walkPackageFiles(*pkg.Tree, pkg.Path, pkg.Name, target, packageNameMapping, prefix, &state); err != nil {
 			return domain.Err[DesiredState](err)
 		}
 	}
@@ -85,13 +114,8 @@ func ComputeDesiredState(packages []domain.Package, target domain.TargetPath, pa
 	return domain.Ok(state)
 }
 
-// processPackageTree walks a package tree and adds link/dir specs to state.
-func processPackageTree(pkg domain.Package, target domain.TargetPath, packageNameMapping bool, translate bool, state *DesiredState) error {
-	return walkPackageFiles(*pkg.Tree, pkg.Path, pkg.Name, target, packageNameMapping, translate, state)
-}
-
 // walkPackageFiles recursively processes files in a package tree.
-func walkPackageFiles(node domain.Node, pkgRoot domain.PackagePath, pkgName string, target domain.TargetPath, packageNameMapping bool, translate bool, state *DesiredState) error {
+func walkPackageFiles(node domain.Node, pkgRoot domain.PackagePath, pkgName string, target domain.TargetPath, packageNameMapping bool, prefix string, state *DesiredState) error {
 	// Process files only (not directories or symlinks)
 	if node.Type == domain.NodeFile {
 		// Compute relative path from package root
@@ -102,10 +126,7 @@ func walkPackageFiles(node domain.Node, pkgRoot domain.PackagePath, pkgName stri
 		relPath := relPathResult.Unwrap()
 
 		// Apply dotfile translation to the relative path (only if enabled)
-		translated := relPath
-		if translate {
-			translated = translatePath(relPath)
-		}
+		translated := scanner.TranslatePathPrefix(relPath, prefix)
 
 		// Compute target path
 		var targetPath domain.TargetPath
@@ -137,7 +158,7 @@ func walkPackageFiles(node domain.Node, pkgRoot domain.PackagePath, pkgName stri
 
 	// Recurse on children
 	for _, child := range node.Children {
-		if err := walkPackageFiles(child, pkgRoot, pkgName, target, packageNameMapping, translate, state); err != nil {
+		if err := walkPackageFiles(child, pkgRoot, pkgName, target, packageNameMapping, prefix, state); err != nil {
 			return err
 		}
 	}
@@ -147,10 +168,12 @@ func walkPackageFiles(node domain.Node, pkgRoot domain.PackagePath, pkgName stri
 
 // claimLinkTarget records a link spec for pkgName at targetPath.
 //
-// A target path may only be claimed by one package. Re-walking the same package,
-// or a package claiming the same path twice, is a no-op rather than an error.
+// Only an identical source may claim a target twice.
 func claimLinkTarget(state *DesiredState, targetPath domain.TargetPath, source domain.FilePath, pkgName string) error {
 	key := targetPath.String()
+	if existing, claimed := state.Links[key]; claimed && existing.Package == pkgName && !existing.Source.Equals(source) {
+		return fmt.Errorf("package %q maps both %q and %q to %q. Rename one source or change dotfile translation", pkgName, existing.Source.String(), source.String(), key)
+	}
 
 	if existing, claimed := state.Links[key]; claimed && existing.Package != pkgName {
 		return domain.ErrDuplicateTarget{
@@ -161,7 +184,7 @@ func claimLinkTarget(state *DesiredState, targetPath domain.TargetPath, source d
 	}
 
 	// Another package already needs this path as a directory holding its links.
-	if dir, claimed := state.Dirs[key]; claimed && dir.Package != pkgName {
+	if dir, claimed := state.Dirs[key]; claimed {
 		return domain.ErrTargetKindConflict{
 			TargetPath:  key,
 			FilePackage: pkgName,
@@ -201,7 +224,7 @@ func addParentDirs(path domain.TargetPath, target domain.TargetPath, pkgName str
 		}
 
 		// Another package already links this exact path as a file
-		if link, claimed := state.Links[parentStr]; claimed && link.Package != pkgName {
+		if link, claimed := state.Links[parentStr]; claimed {
 			return domain.ErrTargetKindConflict{
 				TargetPath:  parentStr,
 				FilePackage: link.Package,
@@ -245,10 +268,6 @@ func relativePath(base domain.PackagePath, target domain.FilePath) domain.Result
 	}
 
 	return domain.Ok(rel)
-}
-
-func translatePath(path string) string {
-	return scanner.TranslatePathAll(path)
 }
 
 // ComputeOperationsFromDesiredState converts desired state into operations

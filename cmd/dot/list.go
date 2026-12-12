@@ -3,13 +3,17 @@ package main
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 
+	"github.com/yaklabco/dot/internal/cli/pretty"
+
 	"github.com/yaklabco/dot/internal/cli/render"
-	"github.com/yaklabco/dot/internal/cli/renderer"
 	"github.com/yaklabco/dot/pkg/dot"
 )
 
@@ -17,87 +21,75 @@ import (
 func newListCommand() *cobra.Command {
 	cmd := NewListCommand(&dot.Config{})
 
-	// Override RunE to build config from global flags
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		cfg, err := buildConfigWithCmd(cmd)
 		if err != nil {
 			return err
 		}
+		return runList(cmd, cfg)
+	}
+	return cmd
+}
 
-		// Load extended config for table_style
-		configPath := getConfigFilePath()
-		extCfg, _ := loadConfigWithRepoPriority(GetCLIFlags().packageDir, configPath)
+func runList(cmd *cobra.Command, cfg dot.Config) error {
+	output, err := resolveQueryOutput(cmd, cfg)
+	if err != nil {
+		return err
+	}
+	sortBy, _ := cmd.Flags().GetString("sort")
+	if cfg.Settings != nil && !changed(cmd, "sort") {
+		sortBy = cfg.Settings.Packages.SortBy
+	}
+	switch sortBy {
+	case "name", "links", "date":
+	default:
+		return fmt.Errorf("invalid --sort %q, use name, links or date", sortBy)
+	}
 
-		// Get flags
-		format, _ := cmd.Flags().GetString("format")
-		color, _ := cmd.Flags().GetString("color")
-		sortBy, _ := cmd.Flags().GetString("sort")
-		showTarget, _ := cmd.Flags().GetBool("show-target")
-
-		// Create client
-		client, err := dot.NewClient(cfg)
-		if err != nil {
-			return formatError(err)
-		}
-
-		// Get list of packages
-		packages, err := client.List(cmd.Context())
-		if err != nil {
-			return formatError(err)
-		}
-
-		// Sort packages
-		sortPackages(packages, sortBy)
-
-		// Create status from packages
-		status := dot.Status{
-			Packages: packages,
-		}
-
-		// Determine colorization
-		colorize := shouldColorize(color)
-
-		// Use clean text format by default, structured formats for others
-		if format == "text" {
-			renderCleanList(cmd.OutOrStdout(), packages, cfg.PackageDir, showTarget)
-		} else {
-			// Print context header for table formats
-			if format == "table" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Package directory: %s\n", cfg.PackageDir)
-				fmt.Fprintf(cmd.OutOrStdout(), "Target directory:  %s\n", cfg.TargetDir)
-				if cfg.ManifestDir != "" {
-					fmt.Fprintf(cmd.OutOrStdout(), "Manifest:          %s\n", cfg.ManifestDir)
-				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "Manifest:          %s/.dot-manifest.json\n", cfg.TargetDir)
-				}
-				fmt.Fprintln(cmd.OutOrStdout())
-			}
-
-			// Create renderer with table_style from config
-			tableStyle := ""
-			if extCfg != nil {
-				tableStyle = extCfg.Output.TableStyle
-			}
-			r, err := renderer.NewRenderer(format, colorize, tableStyle)
-			if err != nil {
-				return fmt.Errorf("invalid format: %w", err)
-			}
-
-			// Render list
-			if err := r.RenderStatus(cmd.OutOrStdout(), status); err != nil {
-				return fmt.Errorf("render failed: %w", err)
-			}
-
-			// Add newline after output for better terminal spacing
-			if format == "table" {
-				fmt.Fprintln(cmd.OutOrStdout())
-			}
-		}
-
+	client, err := dot.NewClient(cfg)
+	if err != nil {
+		return formatError(err)
+	}
+	packages, err := client.List(cmd.Context())
+	if err != nil {
+		return formatError(err)
+	}
+	if output.human() && cfg.Quiet && !hasLinkErrors(packages) {
 		return nil
 	}
 
-	return cmd
+	sortPackages(packages, sortBy)
+	return output.renderList(cmd, cfg, packages)
+}
+
+func (o queryOutput) renderList(cmd *cobra.Command, cfg dot.Config, packages []dot.PackageInfo) error {
+	out := cmd.OutOrStdout()
+	width := o.width
+	if width == 0 || (pretty.IsInteractive() && width > pretty.GetTerminalWidth()) {
+		width = pretty.GetTerminalWidth()
+	}
+	if o.format == "text" {
+		showTarget, _ := cmd.Flags().GetBool("show-target")
+		renderListAtWidth(out, packages, cfg.PackageDir, showTarget, shouldColorize(o.color), width)
+	} else {
+		if o.format == "table" {
+			dir := cfg.ManifestDir
+			if dir == "" {
+				dir = cfg.TargetDir
+			}
+			for _, line := range []string{"Package directory: " + cfg.PackageDir, "Target directory:  " + cfg.TargetDir, "Manifest:          " + filepath.Join(dir, ".dot-manifest.json")} {
+				fmt.Fprintln(out, ansi.Hardwrap(line, width, true))
+			}
+			fmt.Fprintln(out)
+		}
+		if err := o.renderStatus(out, dot.Status{Packages: packages}); err != nil {
+			return err
+		}
+	}
+	if o.human() && len(packages) == 0 && !cfg.Batch && !cfg.Quiet {
+		printEmptyQuery(out, cfg)
+	}
+	return nil
 }
 
 // NewListCommand creates the list command.
@@ -109,6 +101,7 @@ func NewListCommand(cfg *dot.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "list",
+		Args:  cobra.NoArgs,
 		Short: "List all installed packages with health status",
 		Long: `Display information about all installed packages with health indicators.
 
@@ -135,10 +128,7 @@ The list can be sorted by various fields and displayed in multiple output format
 
   # List packages without colors
   dot list --color=never`,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			// Placeholder - will be overridden by newListCommand
-			return nil
-		},
+		RunE: func(cmd *cobra.Command, args []string) error { return runList(cmd, *cfg) },
 	}
 
 	cmd.Flags().StringVarP(&format, "format", "f", "text", "Output format (text, json, yaml, table)")
@@ -169,21 +159,21 @@ func calculateListLayout(packages []dot.PackageInfo, showTarget bool) (listColum
 	stats := listHealthStats{}
 
 	for _, pkg := range packages {
-		if len(pkg.Name) > widths.name {
-			widths.name = len(pkg.Name)
+		if ansi.StringWidth(pkg.Name) > widths.name {
+			widths.name = ansi.StringWidth(pkg.Name)
 		}
 
 		linkText := formatLinkText(pkg.LinkCount)
-		if len(linkText) > widths.linkText {
-			widths.linkText = len(linkText)
+		if ansi.StringWidth(linkText) > widths.linkText {
+			widths.linkText = ansi.StringWidth(linkText)
 		}
 
-		if showTarget && len(pkg.TargetDir) > widths.target {
-			widths.target = len(pkg.TargetDir)
+		if showTarget && ansi.StringWidth(pkg.TargetDir) > widths.target {
+			widths.target = ansi.StringWidth(pkg.TargetDir)
 		}
 
-		if !pkg.IsHealthy && len(pkg.IssueType) > widths.issueType {
-			widths.issueType = len(pkg.IssueType)
+		if !pkg.IsHealthy && ansi.StringWidth(pkg.IssueType) > widths.issueType {
+			widths.issueType = ansi.StringWidth(pkg.IssueType)
 		}
 
 		if pkg.IsHealthy {
@@ -216,17 +206,17 @@ func renderPackageLine(w io.Writer, pkg dot.PackageInfo, widths listColumnWidths
 
 	// Package name
 	fmt.Fprintf(w, "%s  ",
-		colorizer.Accent(fmt.Sprintf("%-*s", widths.name, pkg.Name)))
+		colorizer.Accent(padListCell(pkg.Name, widths.name)))
 
 	// Link count
 	linkText := formatLinkText(pkg.LinkCount)
 	fmt.Fprintf(w, "%s  ",
-		colorizer.Dim(fmt.Sprintf("%-*s", widths.linkText, linkText)))
+		colorizer.Dim(padListCell(linkText, widths.linkText)))
 
 	// Issue type if unhealthy
 	if !pkg.IsHealthy {
 		fmt.Fprintf(w, "%s  ",
-			colorizer.Dim(fmt.Sprintf("%-*s", widths.issueType, pkg.IssueType)))
+			colorizer.Dim(padListCell(pkg.IssueType, widths.issueType)))
 	} else if widths.issueType > 0 {
 		fmt.Fprintf(w, "%s  ", fmt.Sprintf("%-*s", widths.issueType, ""))
 	}
@@ -238,23 +228,38 @@ func renderPackageLine(w io.Writer, pkg dot.PackageInfo, widths listColumnWidths
 			targetText = "(default)"
 		}
 		fmt.Fprintf(w, "%s  ",
-			colorizer.Dim(fmt.Sprintf("→ %-*s", widths.target, targetText)))
+			colorizer.Dim("→ "+padListCell(targetText, widths.target)))
 	}
 
 	// Installation time
+	if pkg.Recovered {
+		fmt.Fprintln(w, colorizer.Dim("installation date unknown (recovered)"))
+		return
+	}
 	timeAgo := formatTimeAgo(pkg.InstalledAt)
 	fmt.Fprintf(w, "%s\n",
 		colorizer.Dim("installed "+timeAgo))
 }
 
+func padListCell(value string, width int) string {
+	return value + strings.Repeat(" ", max(0, width-ansi.StringWidth(value)))
+}
+
 // renderCleanList renders a clean, minimalist package list with subtle colorization.
-func renderCleanList(w io.Writer, packages []dot.PackageInfo, packageDir string, showTarget bool) {
+func renderCleanList(w io.Writer, packages []dot.PackageInfo, packageDir string, showTarget, colorize bool) {
+	renderListAtWidth(w, packages, packageDir, showTarget, colorize, pretty.GetTerminalWidth())
+}
+
+func renderListAtWidth(out io.Writer, packages []dot.PackageInfo, packageDir string, showTarget, colorize bool, width int) {
+	var buf strings.Builder
+	w := &buf
+	defer func() { fmt.Fprint(out, ansi.Hardwrap(buf.String(), width, true)) }()
 	if len(packages) == 0 {
 		fmt.Fprintf(w, "No packages installed\n")
 		return
 	}
 
-	colorizer := render.NewColorizer(shouldUseColor())
+	colorizer := render.NewColorizer(colorize)
 
 	// Header
 	pluralS := ""
@@ -268,7 +273,19 @@ func renderCleanList(w io.Writer, packages []dot.PackageInfo, packageDir string,
 
 	// Render each package
 	for _, pkg := range packages {
-		renderPackageLine(w, pkg, widths, showTarget, colorizer)
+		var line strings.Builder
+		renderPackageLine(&line, pkg, widths, showTarget, colorizer)
+		if ansi.StringWidth(line.String()) > width {
+			single, _ := calculateListLayout([]dot.PackageInfo{pkg}, showTarget)
+			line.Reset()
+			renderPackageLine(&line, pkg, single, showTarget, colorizer)
+		}
+		fmt.Fprint(w, line.String())
+		for _, issue := range pkg.LinkIssues {
+			if issue.Expected != "" {
+				fmt.Fprintf(w, "   %s: %s\n", issue.Path, issue.Message)
+			}
+		}
 	}
 
 	// Print statistics summary

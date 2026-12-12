@@ -155,6 +155,27 @@ logging:
 }
 
 func TestYAMLStrategy_RoundTrip(t *testing.T) {
+	t.Run("commented configuration keeps the entire schema and quotes special values", func(t *testing.T) {
+		cfg := DefaultExtended()
+		cfg.Directories.Target = "/home/me # main"
+		cfg.Update.IncludePrerelease = true
+		cfg.Network.Timeout = 16
+		cfg.Ignore.Patterns = []string{"*.tmp", "!wanted.tmp"}
+		cfg.Ignore.MaxFileSize = 200
+		strategy := NewYAMLStrategy()
+		data, err := strategy.Marshal(cfg, MarshalOptions{IncludeComments: true})
+		require.NoError(t, err)
+		restored, err := strategy.Unmarshal(data)
+		require.NoError(t, err)
+		for _, key := range Keys() {
+			want, err := cfg.Value(key)
+			require.NoError(t, err)
+			got, err := restored.Value(key)
+			require.NoError(t, err)
+			require.Equal(t, want, got, key)
+		}
+	})
+
 	t.Run("marshal then unmarshal preserves data", func(t *testing.T) {
 		original := DefaultExtended()
 		original.Logging.Level = "WARN"
@@ -244,7 +265,7 @@ func TestYAMLStrategy_Comments(t *testing.T) {
 		descriptions := []string{
 			"# Log level: DEBUG, INFO, WARN, ERROR",
 			"# Link mode: relative, absolute",
-			"# Enable directory folding optimization",
+			"# Directory folding is deprecated and unsupported. This setting has no effect.",
 			"# Verbosity level: 0 (quiet), 1 (normal), 2 (verbose), 3 (debug)",
 		}
 

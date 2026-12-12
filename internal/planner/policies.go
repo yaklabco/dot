@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
@@ -41,6 +42,7 @@ func (rp ResolutionPolicy) String() string {
 
 // ResolutionPolicies configures conflict resolution behavior per conflict type
 type ResolutionPolicies struct {
+	TargetFiles     map[string]ResolutionPolicy // exact file overrides for selected bootstrap packages
 	OnFileExists    ResolutionPolicy
 	OnWrongLink     ResolutionPolicy
 	OnPermissionErr ResolutionPolicy
@@ -86,8 +88,8 @@ func applyBackupPolicy(
 	conflict Conflict,
 	backupDir string,
 ) ResolutionOutcome {
-	// Generate timestamp for backup file
-	timestamp := time.Now().Format("20060102-150405")
+	// Multiple installs can back up the same target in the same second.
+	timestamp := time.Now().UTC().Format("20060102-150405")
 
 	// Extract filename from conflict path
 	filename := filepath.Base(conflict.Path.String())
@@ -97,8 +99,7 @@ func applyBackupPolicy(
 	pathSum := sha256.Sum256([]byte(conflict.Path.String()))
 	pathTag := fmt.Sprintf("%x", pathSum[:4])
 
-	// Generate backup path: <backupDir>/<filename>.<pathTag>.<timestamp>
-	backupPath := filepath.Join(backupDir, fmt.Sprintf("%s.%s.%s", filename, pathTag, timestamp))
+	backupPath := filepath.Join(backupDir, fmt.Sprintf("%s.%s.%s.%s", filename, pathTag, timestamp, rand.Text()))
 	backupFilePathResult := domain.NewFilePath(backupPath)
 	if backupFilePathResult.IsErr() {
 		// If backup path is invalid, fall back to fail policy

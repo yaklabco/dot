@@ -422,7 +422,7 @@ func TestFileBackup_SourcePreservation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			sourcePath := "/test/source.txt"
-			backupPath := "/test/backup.bak"
+			backupPath := "/test/" + tc.name + ".bak"
 
 			// Write source file
 			require.NoError(t, fs.WriteFile(ctx, sourcePath, tc.content, 0644))
@@ -486,7 +486,7 @@ func TestFileBackup_LargeFileIntegrity(t *testing.T) {
 
 			// Write and backup
 			sourcePath := "/test/large.bin"
-			backupPath := "/test/large.bak"
+			backupPath := "/test/" + tc.name + ".bak"
 			require.NoError(t, fs.WriteFile(ctx, sourcePath, largeContent, 0644))
 
 			source := domain.MustParsePath(sourcePath)
@@ -530,7 +530,7 @@ func TestFileBackup_PermissionsPreserved(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			content := []byte("test content")
 			sourcePath := "/test/source.txt"
-			backupPath := "/test/backup.bak"
+			backupPath := "/test/" + tc.name + ".bak"
 
 			// Create file with specific permissions
 			require.NoError(t, fs.WriteFile(ctx, sourcePath, content, tc.permissions))

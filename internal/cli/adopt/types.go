@@ -23,7 +23,8 @@ type AdoptGroup struct {
 
 // DiscoveryOptions configures dotfile discovery.
 type DiscoveryOptions struct {
-	ScanDirs       []string // Directories to scan
+	ScanDirs       []string // Additional directories to scan
+	progress       func(string)
 	ExcludeDirs    []string // Directories to exclude
 	MaxFileSize    int64    // Maximum file size (0 = no limit)
 	IgnorePatterns []string // Additional ignore patterns

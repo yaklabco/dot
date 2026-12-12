@@ -199,3 +199,103 @@ func TestClient_DryRun_NoSideEffects(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, plan, "PlanManage should return a plan even in dry-run mode")
 }
+
+func TestGenerateBootstrapUsesActiveManifest(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.ManifestDir = "/test/data/manifest"
+	cfg.PackageNameMapping = true
+	setupTestFixtures(t, cfg.FS, "one", "two")
+	ctx := t.Context()
+	c, err := dot.NewClient(cfg)
+	require.NoError(t, err)
+	require.NoError(t, c.Manage(ctx, "two"))
+	stale := []byte(`{"version":"1.0","packages":{"one":{"name":"one"}}}`)
+	require.NoError(t, cfg.FS.WriteFile(ctx, filepath.Join(cfg.TargetDir, ".dot-manifest.json"), stale, 0o600))
+	res, err := c.GenerateBootstrap(ctx, dot.GenerateBootstrapOptions{FromManifest: true})
+	require.NoError(t, err)
+	require.Len(t, res.Config.Packages, 1)
+	assert.Equal(t, "two", res.Config.Packages[0].Name)
+}
+
+func TestManageHonorsLinkModeAcrossMoves(t *testing.T) {
+	for _, mode := range []dot.LinkMode{dot.LinkRelative, dot.LinkAbsolute} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			base := t.TempDir()
+			cfg := dot.Config{PackageDir: filepath.Join(base, "repo"), TargetDir: filepath.Join(base, "home"), LinkMode: mode, PackageNameMapping: true, FS: adapters.NewOSFilesystem(), Logger: adapters.NewNoopLogger()}
+			src := filepath.Join(cfg.PackageDir, "edit", "prefs")
+			dest := filepath.Join(cfg.TargetDir, "edit", "prefs")
+			require.NoError(t, os.MkdirAll(cfg.TargetDir, 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Dir(src), 0o700))
+			require.NoError(t, os.WriteFile(src, []byte("demo"), 0o600))
+			c, err := dot.NewClient(cfg)
+			require.NoError(t, err)
+			require.NoError(t, c.Manage(t.Context(), "edit"))
+			val, err := os.Readlink(dest)
+			require.NoError(t, err)
+			assert.Equal(t, mode == dot.LinkAbsolute, filepath.IsAbs(val))
+			if mode == dot.LinkAbsolute {
+				assert.Equal(t, src, val)
+				return
+			}
+			plan, err := c.PlanManage(t.Context(), "edit")
+			require.NoError(t, err)
+			assert.Empty(t, plan.Metadata.Conflicts)
+			moved := filepath.Join(base, "moved")
+			require.NoError(t, os.Mkdir(moved, 0o700))
+			for _, dir := range []string{"repo", "home"} {
+				require.NoError(t, os.Rename(filepath.Join(base, dir), filepath.Join(moved, dir)))
+			}
+			data, err := os.ReadFile(filepath.Join(moved, "home", "edit", "prefs"))
+			require.NoError(t, err)
+			assert.Equal(t, "demo", string(data))
+		})
+	}
+}
+
+func TestConfiguredPrefixControlsEveryFileComponent(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Settings = dot.DefaultExtendedConfig()
+	cfg.Settings.Dotfile.Prefix = "hidden-"
+	cfg.PackageNameMapping = true
+	ctx := t.Context()
+	require.NoError(t, cfg.FS.MkdirAll(ctx, "/test/target", 0o755))
+	require.NoError(t, cfg.FS.MkdirAll(ctx, "/test/packages/editor/hidden-data", 0o755))
+	for _, name := range []string{"hidden-settings", "dot-literal"} {
+		require.NoError(t, cfg.FS.WriteFile(ctx, filepath.Join("/test/packages/editor/hidden-data", name), []byte("test"), 0o600))
+	}
+	c, err := dot.NewClient(cfg)
+	require.NoError(t, err)
+	require.NoError(t, c.Manage(ctx, "editor"))
+	for _, name := range []string{".settings", "dot-literal"} {
+		_, err := cfg.FS.ReadLink(ctx, filepath.Join("/test/target/editor/.data", name))
+		assert.NoError(t, err)
+	}
+}
+
+func TestRelativeLinkUnderSymlinkedTarget(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "home")
+	actual := filepath.Join(base, "another", "disk", "user")
+	require.NoError(t, os.MkdirAll(actual, 0700))
+	require.NoError(t, os.Symlink(actual, target))
+	repo := filepath.Join(base, "repo")
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "tools"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "tools", "settings"), []byte("linked"), 0600))
+	c, err := dot.NewClient(dot.Config{PackageDir: repo, TargetDir: target, FS: adapters.NewOSFilesystem(), Logger: adapters.NewNoopLogger(), PackageNameMapping: true, LinkMode: dot.LinkRelative})
+	require.NoError(t, err)
+	require.NoError(t, c.Manage(t.Context(), "tools"))
+	file := filepath.Join(target, "tools", "settings")
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+	assert.Equal(t, "linked", string(data))
+	p, err := c.PlanManage(t.Context(), "tools")
+	require.NoError(t, err)
+	assert.Empty(t, p.Metadata.Conflicts)
+	status, err := c.Status(t.Context())
+	require.NoError(t, err)
+	require.Len(t, status.Packages, 1)
+	assert.True(t, status.Packages[0].IsHealthy)
+	require.NoError(t, c.Unmanage(t.Context(), "tools"))
+	_, err = os.Lstat(file)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
