@@ -83,11 +83,13 @@ Packages without `platform` specified are available on all platforms.
 - `overwrite` - Replace existing files
 - `skip` - Skip conflicting files
 
-**`on_conflict` is currently inert.** The value is validated on load and is written into the file
-by `dot clone bootstrap`, but the clone service does not apply it at install time; it reads only
-`defaults.profile` from this file. Conflict behaviour comes from `symlinks.overwrite` and
-`symlinks.backup` in the dot configuration instead. See
-[Configuration Reference](04-configuration.md).
+During clone a package's `on_conflict` overrides `defaults.on_conflict`.
+If both are absent, the caller's file conflict settings apply. The generator
+uses `backup` by default. These policies apply to regular file collisions.
+A wrong symlink or a path of the wrong type still stops installation.
+`overwrite` requires explicit `--allow-overwrite`. For a read-only review,
+use `dot clone --checkout-only URL` followed by `dot clone --resume -n URL`.
+The selection and effective policies appear before installation.
 
 ### Profiles
 
@@ -337,7 +339,7 @@ Package selection resolves in this order:
 5. An interactive prompt, if attached to a terminal
 6. All platform-compatible packages
 
-`--interactive` does not override an explicit `--profile`. Packages whose names are reserved by dot
+Use either `--interactive` or `--profile`. Combining them fails before checkout. Packages whose names are reserved by dot
 are skipped with a warning at every step.
 
 ### Platform Filtering
@@ -506,9 +508,8 @@ translate package names. An existing file at that path is left untouched.
 
 ### Conflict Management
 
-`on_conflict` is not applied at install time (see Conflict Policy Values above), so record intent
-here but control actual behaviour through `symlinks.overwrite` and `symlinks.backup` in the dot
-configuration.
+Review the policies in the preview. With `skip`, dot leaves the conflicting
+file in place and reports the skipped path.
 
 - Use `fail` for sensitive files (SSH, GPG keys)
 - Use `backup` for user configuration
@@ -566,4 +567,3 @@ dot clone <url> --profile minimal
 **Cause:** Package filtered by platform specification
 
 **Expected Behavior:** Platform filtering is automatic and correct
-

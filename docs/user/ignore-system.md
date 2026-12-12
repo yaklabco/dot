@@ -178,6 +178,7 @@ When `use_defaults: true`, these patterns are applied:
 - `.DS_Store`, `.Trash`, `.Spotlight-V100`, `.TemporaryItems` - macOS metadata
 - `Thumbs.db`, `desktop.ini` - Windows metadata
 - `.dotignore`, `.dotbootstrap.yaml` - dot's own metadata files
+- Environment files include `.env`, `.env.*`, `dot-env` and `dot-env.*`
 - `.gnupg`, `.password-store` - key and password stores
 - `.ssh/*.pem`, `.ssh/id_*`, `.ssh/*_rsa`, `.ssh/*_ecdsa`, `.ssh/*_ed25519` - SSH keys
 
@@ -287,6 +288,19 @@ Patterns are concatenated in this order and the last matching pattern decides:
 
 A package `.dotignore` therefore has the highest priority and can un-ignore, with `!`, anything set
 by the configuration file or by `--ignore`.
+
+Use a verbose dry run to see the path, action, pattern and rule source. For example,
+if `vim/.dotignore` contains `!notes.tmp`, the first command includes that file. The
+second command skips the package rules for this run and excludes it.
+
+```bash
+dot -nv --ignore '*.tmp' manage vim
+dot -nv --no-dotignore --ignore '*.tmp' manage vim
+```
+
+The summary counts ignored entries, unsupported symlinks, oversized files, empty
+packages and links already pointing to the correct destination. Use `remanage` to
+retire previously installed links after changing the filters.
 
 ## Best Practices
 

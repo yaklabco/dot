@@ -181,10 +181,9 @@ dot config set symlinks.backup true
 # Retry: the conflicting file is moved into the backup directory
 dot manage dot-vim
 
-# Compare versions. Backups are named
-# <filename>.<hash>.<timestamp> under <target>/.dot-backup.
-ls ~/.dot-backup
-diff ~/.dot-backup/.vimrc.3f9a1c07.20260727-121603 ~/dotfiles/dot-vim/dot-vimrc
+# Show the retained backup paths. Hidden filenames need ls -a.
+dot -n unmanage dot-vim
+ls -a ~/.dot-backup
 
 # Merge if needed
 vim ~/dotfiles/dot-vim/dot-vimrc
@@ -200,12 +199,12 @@ dot remanage dot-vim
 dot manage dot-vim
 # Error: conflict at ~/.vim/.vimrc
 
-# Adopt instead (explicit package name)
-dot adopt dot-vim ~/.vimrc
+# Keep the local version in a separate package.
+dot adopt local-vim ~/.vim/.vimrc
 
 # Edit in package
-vim ~/dotfiles/dot-vim/dot-vimrc
-git add dot-vim/
+vim ~/dotfiles/local-vim/dot-vim/dot-vimrc
+git add local-vim/
 git commit -m "feat(vim): adopt existing configuration"
 ```
 
@@ -217,8 +216,8 @@ dot adopt ~/.vimrc
 # Creates package: dot-vimrc
 
 # Or for a directory
-dot adopt ~/.ssh
-# Creates package: dot-ssh
+dot adopt ~/.vim
+# Creates package: dot-vim
 ```
 
 **Multiple Related Files**:
@@ -228,13 +227,11 @@ taken as the package name, so a glob must be preceded by an explicit package
 name.
 
 ```bash
-# Adopt all git-related config files into a single package
-dot adopt dot-git .git*
-# Shell expands to: dot adopt dot-git .gitconfig .gitignore .git-credentials
+# Name the settings explicitly to leave any credential files alone.
+dot adopt dot-git .gitconfig .gitignore
 
 # Or with zsh configs
-dot adopt dot-zsh .zsh*
-# Adopts .zshrc .zshenv .zprofile into package dot-zsh
+dot adopt dot-zsh .zshrc .zprofile
 
 # Commit
 git add dot-git/ dot-zsh/
@@ -333,9 +330,12 @@ sudo mv dot /usr/local/bin/
 # Clone dotfiles
 git clone https://github.com/username/dotfiles.git ~/dotfiles
 
-# Reinstall all
+# Review eligible packages and choose the ones you want
 cd ~/dotfiles
-dot manage $(ls -d */ | tr -d '/')
+dot --dir . clone bootstrap --dry-run
+packages=(dot-vim dot-zsh "editor tools")
+dot --dir . --dry-run manage -- "${packages[@]}"
+dot --dir . manage -- "${packages[@]}"
 
 # Verify
 dot status
@@ -357,10 +357,15 @@ table in [Command Reference](05-commands.md) before migrating, or set
 stow -D test-package
 dot manage test-package
 
-# Phase 2: Migrate all
+# Phase 2. Select packages explicitly and validate every directory first
 cd ~/dotfiles
-for pkg in */; do stow -D "$pkg"; done
-dot manage $(ls -d */ | tr -d '/')
+packages=(dot-vim "editor tools")
+for pkg in "${packages[@]}"
+do
+    test -d "$pkg" || exit 1
+done
+stow -D -- "${packages[@]}" || exit 1
+dot --dir . manage -- "${packages[@]}" || stow -- "${packages[@]}"
 
 # Phase 3: Remove Stow
 brew uninstall stow
@@ -393,9 +398,9 @@ jobs:
 ```
 
 `dot doctor` exits 1 on warnings and 2 on errors, so the verify step fails the
-job when the installation is unhealthy. Disable the startup update check in CI
-with `check_on_startup: false`; it is enabled by default and adds up to three
-seconds per invocation.
+job when the installation is unhealthy. Dot skips startup release checks in
+batch mode and when stderr is not a terminal. On interactive runs, eligible
+checks refresh the cache in the background.
 
 ## Next Steps
 
@@ -406,4 +411,3 @@ seconds per invocation.
 ## Navigation
 
 **[↑ Back to Main README](../../README.md)** | [User Guide Index](index.md) | [Documentation Index](../README.md)
-

@@ -61,36 +61,34 @@ ignore set is built, then reused for every path evaluation.
 
 ## Directory Folding
 
-Directory folding is not implemented. The planner emits one symlink per file
-in the package; there is no case in which a directory-level symlink is created
-for a managed package.
-
-```
-~/.vim/colors/theme.vim -> ~/dotfiles/dot-vim/colors/theme.vim
-~/.vim/autoload/plugin.vim -> ~/dotfiles/dot-vim/autoload/plugin.vim
-~/.vim/ftplugin/go.vim -> ~/dotfiles/dot-vim/ftplugin/go.vim
-```
-
-The `symlinks.folding` configuration key is accepted and appears in
-`dot config list`, but nothing reads it, so setting it has no effect. There is
-no `--no-folding` flag and no per-package metadata file that controls folding.
-
-Adopted directories are the one place a single directory-level symlink appears,
-because `dot adopt` on a directory moves its contents to the package root and
-links the original path to that root. That structure is a property of adoption,
-not of folding.
+`dot manage` creates one symlink per file. For example, a package containing
+`colors/theme.vim` and `autoload/plugin.vim` creates two links inside real
+directories under the target. The deprecated `symlinks.folding` setting defaults
+to `false`. Existing files may retain `true`, which has no effect on the plan.
 
 ## Link Mode
 
-All symlinks are absolute:
+Use `symlinks.mode` to choose the path stored in each new link.
+Suppose `/home/alice/.vim/vimrc` should point to
+`/home/alice/dotfiles/dot-vim/vimrc`.
 
-```
-/home/user/.vim/.vimrc -> /home/user/dotfiles/dot-vim/dot-vimrc
+| Setting | Path stored in the symlink |
+|---|---|
+| `relative` (default) | `../dotfiles/dot-vim/vimrc` |
+| `absolute` | `/home/alice/dotfiles/dot-vim/vimrc` |
+
+Relative paths start at the directory containing the link. Moving both trees
+together keeps relative links usable if their layout stays the same.
+An absolute link keeps pointing to the same source if the target directory moves.
+
+```sh
+dot config get symlinks.mode --show-origin
+dot config set symlinks.mode relative
+dot --dry-run manage dot-vim
 ```
 
-The `symlinks.mode` configuration key accepts `relative` and `absolute` but is
-not connected to the planner, so it has no effect. Moving the package directory
-breaks every link; recreate them with `dot remanage`.
+Editing the setting alone leaves existing links untouched. To inspect a link
+after installation, run `readlink ~/.vim/vimrc`.
 
 ## Dry-Run Mode
 
@@ -162,9 +160,8 @@ Moves the conflicting file into the backup directory, then creates the symlink.
 Enable with `symlinks.backup: true`.
 
 Backups are written to `<target>/.dot-backup` (override with `--backup-dir`) as
-`<filename>.<hash>.<timestamp>`, for example
-`.vimrc.3f9a1c07.20260727-121603`. The hash is derived from the full source
-path, so files sharing a basename across directories never collide. The backup
+`<filename>.<hash>.<timestamp>.<suffix>`. The hash identifies the target path.
+A random suffix distinguishes backups created in the same second. The backup
 directory is created on demand. The `symlinks.backup_suffix` setting is not
 used by this policy.
 
@@ -175,11 +172,9 @@ Deletes the conflicting file and creates the symlink. Enable with
 
 #### Skip Policy
 
-The planner implements a skip policy, but it is not reachable from the CLI or
-the configuration file.
-
-Policies cannot be configured per package. The configuration file has no
-per-package section.
+For `dot clone`, set `on_conflict: skip` in the bootstrap defaults or on an
+individual package to leave conflicting files in place. Ordinary `manage`
+uses the symlink settings above.
 
 ## State Management
 
@@ -376,26 +371,23 @@ dot -vvv manage dot-vim
 
 ### Structured Logging
 
-JSON output for automation:
+Use `--log-json` to write one JSON diagnostic per line to stderr. Keep
+stdout separate so the preview remains readable. Add `-v` to include
+the selected configuration and paths.
 
 ```bash
-# JSON logs
-dot --log-json manage dot-vim
-
-# Parse with jq
-dot --log-json manage dot-vim 2>&1 | jq '.level'
+dot -v --log-json --dry-run manage dot-vim 2>diagnostics.jsonl
+jq -r '[.level, .msg] | @tsv' diagnostics.jsonl
 ```
 
 ### Quiet Mode
 
-Suppress all output except errors:
+Quiet mode suppresses routine messages. Errors and requested data such
+as JSON reports remain available. Batch mode also disables prompts and paging.
 
 ```bash
-# Script-friendly
 dot --quiet manage dot-vim
-result=$?
-
-# Batch mode additionally disables interactive prompts
+dot --quiet status --format json
 dot --batch manage dot-vim
 ```
 

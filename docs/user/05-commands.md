@@ -58,14 +58,15 @@ Shows planned operations with no filesystem modifications.
 
 #### `-q, --quiet`
 
-Suppress non-error output.
+Suppress routine messages while preserving errors and requested data.
 
-**Example**:
 ```bash
 dot --quiet manage dot-vim
+dot --quiet status --format json
 ```
 
-Only errors printed. Useful for scripting.
+Use `--batch` to disable prompts and the pager.
+Supply required choices explicitly, such as file paths for adoption.
 
 ### Verbosity Options
 
@@ -90,14 +91,13 @@ dot -vvv remanage dot-zsh  # Trace level
 
 #### `--log-json`
 
-Output logs in JSON format.
+Write one JSON diagnostic per line to stderr. Command data stays on stdout.
+Use `-v` for details about the selected directories and configuration.
 
-**Example**:
 ```bash
-dot --log-json manage dot-vim
+dot -v --log-json status --format json 2>diagnostics.jsonl
+jq -r '.msg' diagnostics.jsonl
 ```
-
-JSON output for log aggregation and parsing.
 
 #### `--no-color`
 
@@ -116,19 +116,23 @@ not accepted by other commands.
 
 #### `--ignore PATTERN`
 
-Add ignore pattern (repeatable). Patterns are globs. Prefix a pattern with `!`
-to re-include a file that an earlier pattern excluded.
+Repeat `--ignore` to add glob patterns. Prefix a pattern with `!` to include a
+file that an earlier pattern excluded. The last matching rule wins. Dot reads
+defaults, configuration, command-line patterns and the package's `.dotignore`
+in that order. Use `--no-dotignore` to enforce a one-time exclusion if the
+package has a conflicting rule. Use `-nv` to preview the deciding pattern.
 
 **Example**:
 ```bash
 dot --ignore "*.log" manage dot-vim
 dot --ignore "*.log" --ignore "!important.log" manage dot-zsh
+dot -nv --no-dotignore --ignore "*.log" manage dot-zsh
 ```
 
 ### Other Global Options
 
 - `--backup-dir PATH`: Directory for conflict backups; default `<target>/.dot-backup`
-- `--batch`: Non-interactive mode for scripting; implies `--quiet`
+- `--batch` disables prompts, paging and routine success messages. Requested output remains visible.
 - `--max-file-size SIZE`: Skip files larger than this (e.g. `100MB`); `0` or empty means no limit
 - `--no-defaults`: Disable the built-in ignore patterns
 - `--no-dotignore`: Ignore per-package `.dotignore` files
@@ -145,17 +149,17 @@ symlinks:
   backup: false     # move conflicting files to the backup directory
 ```
 
-Precedence is `overwrite`, then `backup`, then fail (the default). The `skip`
-policy exists in the planner but is not reachable from the CLI or the
-configuration file.
+Precedence is `overwrite`, then `backup`, then fail (the default). A clone
+can also apply `on_conflict: skip` from its bootstrap configuration.
 
 When the backup policy applies, the conflicting file is moved to
 `<target>/.dot-backup` (override with `--backup-dir`) under the name
-`<filename>.<hash>.<timestamp>`, for example
-`.vimrc.3f9a1c07.20260727-121603`. The hash is derived from the full source
-path, so files sharing a basename across directories never collide. The backup
+`<filename>.<hash>.<timestamp>.<suffix>`. The hash identifies the target path,
+the timestamp uses UTC and the random suffix separates rapid backups. The backup
 directory is created on demand. The `symlinks.backup_suffix` setting is not
-used by the backup policy.
+used by the backup policy. Refresh preserves recorded backups. Preview an
+uninstall with `dot -n unmanage PACKAGE` to see retained backup paths.
+Uninstalling a managed package leaves those backups in place.
 
 ## Package Management Commands
 
@@ -174,7 +178,11 @@ dot clone [options] REPOSITORY_URL
 **Options**:
 - `--profile NAME`: Installation profile from bootstrap config
 - `--interactive`: Interactively select packages to install
-- `--force`: Overwrite package directory if exists
+- `--checkout-only` keeps the checkout for inspection without installing packages.
+- `--resume` installs from the matching local origin and branch without fetching.
+- `--force` on a populated directory also requires a matching checkout.
+- `--save` records the destination in the user configuration.
+- `--allow-overwrite` permits an overwrite policy to replace existing files.
 - `--branch NAME`: Branch to clone (defaults to repository default)
 
 All global options also apply.
@@ -187,8 +195,8 @@ Like `git clone`, the repository is cloned into a subdirectory named after the r
 
 **Workflow**:
 1. Determines target directory (from repository name or `--dir` flag)
-2. Validates target directory is empty (unless `--force`)
-3. Clones repository to target directory
+2. Validates an empty destination or a matching checkout for resume
+3. Clones the repository unless resuming
 4. Loads optional `.dotbootstrap.yaml` configuration
 5. Selects packages (via profile, interactively, or all)
 6. Filters packages by current platform
@@ -238,13 +246,15 @@ dot clone https://github.com/user/dotfiles --interactive
 # Clone to specific directory (overrides default behavior)
 dot clone --dir ~/my-packages https://github.com/user/dotfiles
 
-# Overwrite existing package directory
-dot clone --force https://github.com/user/dotfiles
+# Inspect a checkout before linking any files
+dot clone --checkout-only https://github.com/user/dotfiles
+dot clone --resume --dry-run https://github.com/user/dotfiles
+dot clone --resume --save https://github.com/user/dotfiles
 
 # Clone via SSH
 dot clone git@github.com:user/dotfiles.git
 
-# Preview what would be installed
+# Preview the destination without fetching
 dot --dry-run clone https://github.com/user/dotfiles
 ```
 
@@ -252,11 +262,17 @@ dot --dry-run clone https://github.com/user/dotfiles
 
 Common errors and solutions:
 
-- **Package directory not empty**: Use `--force` to overwrite
+- A populated directory requires `--resume` and a matching origin. Choose a different empty `--dir` for another checkout.
 - **Authentication failed**: Set `GITHUB_TOKEN` or configure SSH keys
 - **Clone failed**: Verify URL, network connection, and repository access
 - **Bootstrap invalid**: Check `.dotbootstrap.yaml` syntax
 - **Profile not found**: Verify profile exists in bootstrap config
+
+Select a profile with `--profile` or choose interactively with
+`--interactive`. The two flags are mutually exclusive. At the selector,
+`q` cancels installation and `none` succeeds with zero packages. Both keep
+the checkout. Without a profile or a terminal, all eligible packages are
+selected. Preview plain repositories to catch directories such as `docs`.
 
 **Platform Filtering**:
 
@@ -280,6 +296,14 @@ Platform filtering is automatic based on current system.
 - `clone bootstrap`: Generate bootstrap configuration from installation
 
 ### clone bootstrap
+
+Use `--layout auto|prefixed|full-tree` to choose how package names map to
+the target. Both `-n` and `--dry-run` write just the proposed YAML to stdout.
+Layout, example paths, exclusions and planned repository settings go to
+stderr. Discovery ignores hidden folders, reserved names, `node_modules`
+and `vendor`. Review the remaining names before committing. Existing
+repository settings are kept. Use `--from-manifest` to export the packages
+recorded for this source and target.
 
 Generate bootstrap configuration from existing dotfiles installation.
 
@@ -432,8 +456,13 @@ To place files directly in the target root (the pre-0.4 layout), set
 `dotfile.package_name_mapping: false` in the configuration file. Package name
 mapping is enabled by default.
 
-Symlinks are always absolute. The `symlinks.mode` configuration key is
-accepted but is not connected to the planner, so it has no effect.
+Symlinks are relative by default. Set `symlinks.mode: absolute` to store
+absolute destinations. Adopted packages retain their original target paths.
+
+The target root must exist. Create a new target with `mkdir -p ~/test-home`
+before using `--target ~/test-home`. Dot creates missing subdirectories.
+The manifest tracks each package and target directory pair independently.
+Use the same `--dir` and `--target` values for subsequent commands.
 
 **Examples**:
 ```bash
@@ -480,8 +509,13 @@ Summary:
   Conflicts: 0
 ```
 
-When a package is already installed and unchanged, the command reports that
-there is nothing to do and exits successfully.
+A blocked plan fails in both preview and execution. Dot identifies the
+obstruction before applying changes across the selected packages. Duplicate
+package arguments count once. Reserved package names are reported separately.
+An unchanged or fully filtered package exits successfully. The summary
+distinguishes empty packages, ignored paths, unsupported symlinks, oversized
+files and correct links. The default scan excludes `.env`, `.env.*` and their
+`dot-` equivalents. Check the included and excluded warnings before proceeding.
 
 **Exit Codes**:
 - `0`: Success
@@ -503,10 +537,15 @@ dot unmanage --all [options]
 **Options**:
 - All global options
 - `--all`: Remove all managed packages
-- `--yes, --force`: Skip confirmation prompt (for use with --all)
-- `--purge`: Delete package directory after removing links
-- `--no-restore`: Skip restoring adopted packages to target
-- `--cleanup`: Remove orphaned packages from manifest only
+- `--yes`, `-y` and `--force` confirm `--all` or `--purge`. Scripts must supply confirmation.
+- `--purge` deletes the package source and removes links without restoring copies.
+- `--no-restore` leaves adopted files in the package and removes their links.
+- `--cleanup` removes orphaned records from the manifest and skips healthy packages.
+- `--forget` drops ownership records and leaves all files and links untouched.
+
+Choose at most one of `--purge`, `--no-restore`, `--cleanup` and `--forget`.
+Preview a purge first. Dot lists the source paths to be deleted and refuses to
+purge a package installed in another target using the same manifest.
 
 **Examples**:
 ```bash
@@ -516,8 +555,8 @@ dot unmanage dot-vim
 # Remove adopted package (restores files to target, keeps in package)
 dot unmanage dot-ssh
 
-# Remove with purge (deletes package directory)
-dot unmanage --purge dot-vim
+# Preview deletion of the package directory
+dot -n unmanage --purge dot-vim
 
 # Remove without restoring (for adopted packages)
 dot unmanage --no-restore dot-ssh
@@ -530,9 +569,6 @@ dot unmanage --all
 
 # Remove all packages without confirmation
 dot unmanage --all --yes
-
-# Remove all packages and delete directories
-dot unmanage --all --purge --force
 
 # Preview removing all packages
 dot --dry-run unmanage --all
@@ -548,7 +584,7 @@ For **managed packages** (created with `dot manage`):
 
 For **adopted packages** (created with `dot adopt`):
 1. Removes symlinks
-2. **Copies files back to target** (unless `--no-restore`)
+2. **Copies files back to target** unless `--no-restore` or `--purge` is set
 3. Removes from manifest  
 4. Package directory preserved (unless `--purge`)
 
@@ -586,7 +622,8 @@ When using `--all`:
 3. Requires confirmation unless `--yes`, `--force`, or `--dry-run` specified
 4. Applies same behavior as individual unmanage (restore adopted by default)
 
-This is useful for completely resetting your system to pre-dot state.
+The preview groups actions and lists package counts in name order. Add `-v`
+to show every path. A dry run does not change files or the manifest.
 
 **Cleanup Mode**:
 
@@ -596,23 +633,26 @@ Use `--cleanup` to remove orphaned packages (missing links or directories):
 dot unmanage --cleanup old-package
 ```
 
-Only updates manifest, no filesystem operations.
+Cleanup updates only the manifest. For a symlink you intentionally redirected
+elsewhere, use `dot -n unmanage --forget PACKAGE` to preview dropping the
+record. Omit `-n` to apply. Normal removal checks the recorded destination
+before unlinking each path and stops on a mismatch.
 
 **Example Output**:
 ```
-✓ Unmanaged and restored 1 package
+Unmanaged 1 package
+Restored 1 path
+Unlinked 1 link
 ```
 
 **Safety Guarantees**:
 - Only removes links pointing to package directory
 - Preserves non-managed files
-- Deletion is verified before it happens: dot refuses to remove a regular file
-  or a symlink that now points elsewhere, reporting
-  `refusing to delete <path>: <reason>`
+- Refuses to remove a regular file or a link now pointing elsewhere
 - If a rollback cannot restore a path, the failure is reported rather than
   silently ignored
 - Adopted packages restored by default (preserves your data)
-- Confirmation required for `--all` operations
+- Confirmation required for `--all` and `--purge` operations
 
 **Exit Codes**:
 - `0`: Success
@@ -657,10 +697,10 @@ dot -vv remanage dot-zsh
 
 **Incremental Detection**:
 - **Unchanged packages with valid links**: Skipped entirely (no-op)
-- **Changed packages**: Unmanaged then managed (full update)
+- **Changed packages** keep working links. Dot adds new ones and retires links for removed or ignored paths.
 - **Packages with missing links**: Recreates missing symlinks
 - **New packages**: Managed
-- **Adopted packages**: Preserves adoption structure (single directory symlink)
+- **Adopted packages** retain their recorded file and directory locations.
 
 **Missing Link Detection**:
 
@@ -683,13 +723,15 @@ ls -la ~/.vim/.vimrc
 # /home/user/.vim/.vimrc -> /home/user/dotfiles/dot-vim/dot-vimrc
 ```
 
-The command reports only a total; there are no per-package changed or skipped
-lines.
+Use `dot -nv remanage dot-vim` to see additions, repairs, retired links,
+unchanged links and content hash updates. Editing a linked file updates its
+content immediately. Refresh records the changed hash without replacing the
+link. All selected packages are planned before any links change.
 
 **Package Source Preservation**:
 
 `remanage` preserves the original package type:
-- **Adopted packages**: Maintains single directory symlink structure
+- **Adopted packages** retain a single link for a directory or the exact targets of individual files.
 - **Managed packages**: Maintains individual file symlinks
 
 This ensures adopted directories aren't converted to managed packages.
@@ -711,7 +753,9 @@ dot sync [options]
 manifest.
 
 **Options**:
-- `--push`: Commit and push local changes after syncing
+- `--push` commits the whole working tree, including untracked files, and pushes all pending commits.
+- `--push --staged` commits only the index before pulling to preserve partial staging.
+- `--require-healthy` exits with an error before publication if packages are missing or unhealthy.
 
 All global options also apply.
 
@@ -735,7 +779,8 @@ executable, so it uses your existing remotes, credentials, and hooks.
 3. Prints a health summary: how many packages are healthy out of the total
 4. Lists uncommitted local changes grouped by package, or prints nothing extra
    when the tree is clean
-5. With `--push`, commits every working-tree change and pushes it
+5. With `--push`, publishes pending commits even on a clean tree. Unless
+   `--staged` was used, it commits all remaining changes first.
 
 **Commit Message Format**:
 
@@ -780,17 +825,11 @@ dot --dir ~/dotfiles sync
 
 **Rebase Conflicts**:
 
-If the rebase stops with conflicts, `sync` prints the conflicted paths and
-exits non-zero without attempting to resolve them:
-
-```text
-✗ Rebase stopped with conflicts
-  • dot-vim/dot-vimrc
-  Resolve the conflicts in /home/user/dotfiles, then run 'dot sync' again.
-```
-
-Resolve the conflicts in the package directory with your usual git tools
-(`git status`, `git add`, `git rebase --continue`), then run `dot sync` again.
+Inspect `git status` and resolve the listed paths. Stage each resolution
+and run `git rebase --continue` until the rebase finishes, or cancel with
+`git rebase --abort`. If Git stopped while restoring local edits after a
+completed rebase, inspect the retained stash and resolve any unmerged
+paths. Retry sync only when Git has finished.
 
 **Error Handling**:
 
@@ -800,8 +839,8 @@ Common errors and solutions:
   dotfiles clone, or initialize one with `git init`
 - **git executable not found**: Install git; `sync` shells out to the system
   binary
-- **Push rejected**: The remote moved ahead. Run `dot sync` again to rebase,
-  then `dot sync --push`
+- For a rejected push, address the cause reported by Git and repeat the
+  same push command. A pending commit can be pushed without another edit.
 - **Package in the manifest missing from the package directory**: Another
   machine deleted the package. Run `dot unmanage PACKAGE` to remove its
   leftover links
@@ -851,19 +890,24 @@ with an error directing you to the argument forms.
 Exactly one argument; the package name is derived from the path:
 ```bash
 dot adopt .vimrc      # Creates package: dot-vimrc
-dot adopt .ssh        # Creates package: dot-ssh
-dot adopt .config     # Creates package: dot-config
+dot adopt .vim        # Creates package: dot-vim
+dot adopt .config     # Creates config-files
+dot adopt .dot        # Creates dot-files
 ```
+
+Dot reserves `dot`, `.dot` and `dot-config`. Automatic naming also uses
+`config-files` for a path named `dot-config` and `dot-files` for `dot`.
+Interactive suggestions are editable and may be shorter than the automatic
+name for a single path. For example, the picker suggests `vim` for `.vimrc`.
 
 #### Multiple Files
 
-Two or more arguments means the first is the package name and the rest are
-files. Shell globs expand before dot runs, so a glob must be preceded by an
-explicit package name:
+With two or more arguments, the first is the package name and the rest
+are paths. Name files explicitly to avoid including credentials or history.
 
 ```bash
-dot adopt dot-git .git*     # Package dot-git, all .git* files
-dot adopt dot-zsh .zsh*     # Package dot-zsh, all .zsh* files
+dot adopt dot-git .gitconfig .gitignore
+dot adopt dot-zsh .zshrc .zprofile
 ```
 
 Without a leading package name, `dot adopt .git*` treats the first expanded
@@ -902,57 +946,37 @@ cd /tmp
 dot adopt .vimrc                   # Adopts $HOME/.vimrc (not /tmp/.vimrc)
 ```
 
-**Note:** The `./` prefix explicitly means "from current directory", while bare paths maintain backward compatibility by resolving from the target directory.
+All selected files must resolve inside the target. Dot rejects overlapping
+selections, paths through symlinked parents and standalone relative symlinks
+whose destination would change after moving them. Adopt the referenced file
+instead. Choose a separate package if the destination already contains
+ordinary files. Adding adoption metadata would change their placement on
+other machines.
+Dot validates all selected groups before moving files.
 
-**Directory Adoption**:
+#### Layout and portability
 
-When adopting a directory, `dot` creates a **flat structure** in the package with the directory contents at the package root:
+When you adopt one directory, its contents become the package root. The
+original directory becomes a single link. Its children keep their exact
+names, including hidden entries, and their permission bits. Adopting
+individual files encodes a leading dot as `dot-` in each path component and
+keeps the original target path for each file.
 
-```bash
-# Before: ~/.ssh/ with files
-~/.ssh/
-├── config
-├── id_rsa
-└── known_hosts
+| Command | Package path | Original target |
+|---------|--------------|-----------------|
+| `dot adopt .vimrc` | `dot-vimrc/dot-vimrc` | `~/.vimrc` |
+| `dot adopt editor .config/nvim/init.vim` | `editor/dot-config/nvim/init.vim` | `~/.config/nvim/init.vim` |
+| `dot adopt nvim .config/nvim` | `nvim/` | `~/.config/nvim` |
 
-# After: dot adopt .ssh
-~/dotfiles/dot-ssh/       # Package root contains directory contents
-├── config
-├── id_rsa
-└── known_hosts
+**Commit the layout file with the package.** Dot stores relative paths in
+`PACKAGE/.dot-adopt.json`. A directory linked as a whole uses a sibling file
+named `.dot-adopt-PACKAGE.json`, such as `.dot-adopt-nvim.json`, so the file
+stays outside the live directory. A fresh install reads this mapping without
+needing the first machine's manifest.
 
-~/.ssh -> ~/dotfiles/dot-ssh  # Single symlink to package root
-```
-
-**File Adoption**:
-
-Single files are placed in a package directory with dotfile translation:
-
-```bash
-# Before: ~/.vimrc
-
-# After: dot adopt .vimrc
-~/dotfiles/dot-vimrc/
-└── dot-vimrc
-
-~/.vimrc -> ~/dotfiles/dot-vimrc/dot-vimrc
-```
-
-**Dotfile Translation**:
-
-Dotfiles (starting with `.`) have the dot replaced with `dot-` prefix:
-- `.vimrc` → `dot-vimrc`
-- `.ssh` → `dot-ssh`
-- `.config` → `dot-config`
-- Nested: `.config/nvim/init.vim` → `dot-config/nvim/init.vim`
-
-**Behavior**:
-1. Determines adoption mode (interactive, auto-naming, or explicit)
-2. Derives or uses provided package name
-3. Creates package directory structure
-4. Moves files/directories to package (applying dotfile translation)
-5. Creates symlinks in original locations
-6. Records package as "adopted" in manifest
+After a normal `unmanage`, adopting an identical restored file again reuses
+the package copy. If the contents or permissions differ, dot keeps both
+copies and asks you to compare them or choose another package.
 
 **Exit Codes**:
 - `0`: Success
@@ -960,340 +984,221 @@ Dotfiles (starting with `.`) have the dot replaced with `dot-` prefix:
 
 ## Query Commands
 
+Use `dot list` for an inventory, `dot status` for individual links and
+`dot doctor` to investigate a problem. All three inspect the installation
+selected by `--dir` and `--target`.
+
+| Option | Values | Default setting |
+| --- | --- | --- |
+| `-f, --format` | `text`, `table`, `json`, `yaml` | `output.format`, initially `text` |
+| `--color` | `auto`, `always`, `never` | `output.color`, initially `auto` |
+
+Explicit flags override saved settings. Either `--no-color` or a nonempty
+`NO_COLOR` disables color even with `--color always`. JSON and YAML contain
+no terminal styling or onboarding advice.
+
+Use `--quiet` to suppress healthy text and table reports. Problems and
+structured reports remain visible. Use `--batch` to avoid prompts and paging.
+In an empty installation the regular text report names the source directory
+and suggests a preview command.
+
 ### status
 
-Display installation status for packages.
-
-**Synopsis**:
 ```bash
 dot status [options] [PACKAGE...]
-```
-
-**Arguments**:
-- `PACKAGE` (optional): Specific packages to query (default: all)
-
-**Options**:
-- `-f, --format FORMAT`: Output format (`text`, `json`, `yaml`, `table`); default `text`
-- `--color WHEN`: Colorize output (`auto`, `always`, `never`); default `auto`
-- All global options
-
-**Examples**:
-```bash
-# All packages
 dot status
-
-# Specific packages
-dot status dot-vim dot-zsh
-
-# JSON output
-dot status --format json
-
-# YAML output
-dot status --format yaml
-
-# Table format
-dot status --format table
-
-# Combine with verbosity
-dot -v status dot-vim
+dot status 'dev box' vim
+dot status --format json vim missing
 ```
 
-**Output Fields**:
-- Package name
-- Link count
-- Installation time, expressed as an interval
-- List of link paths relative to the target directory
+With no names, status reports every installed package. With names, it
+preserves the first occurrence of each request. If a name is missing,
+status still reports the installed packages and exits with code `1`.
+Human output lists the missing names once. JSON and YAML include a
+`not_found` array when needed.
 
-**Example Output (text)**:
-```
-dot-vim
+The paths are relative to the target directory. Text includes the first five
+paths from each sorted file list and any additional paths with problems.
+For example, removing the first link from a two-file installation produces
+this report.
+
+```text
+dev box
   Links: 2
   Installed: just now
   Files:
-    .vim/.vimrc
-    .vim/colors/theme.vim
+    dev box/a  [broken_link] Link does not exist
+    dev box/b
 ```
 
-Text output lists at most five files per package, followed by
-`... and N more`.
-
-**Example Output (JSON)**:
-```json
-{
-  "packages": [
-    {
-      "name": "dot-vim",
-      "source": "managed",
-      "installed_at": "2026-07-27T12:25:00Z",
-      "link_count": 2,
-      "links": [
-        ".vim/.vimrc",
-        ".vim/colors/theme.vim"
-      ],
-      "target_dir": "/home/user",
-      "package_dir": "/home/user/dotfiles/dot-vim",
-      "is_healthy": false,
-      "issue_type": "missing links"
-    }
-  ]
-}
-```
-
-JSON output is an object with a `packages` array, not a bare array. Scripts
-must address it as `.packages[]`.
-
-Naming a package that is not installed produces an error.
-
-**Exit Codes**:
-- `0`: Success
-- `1`: Error querying status, or a named package was not found
+A successful query exits with code `0` even if a recorded link is broken.
+Use `dot doctor` when a script needs an exit code based on health.
 
 ### doctor
 
-Validate installation health and detect issues.
-
-**Synopsis**:
 ```bash
 dot doctor [options]
-```
-
-**Options**:
-- `-f, --format FORMAT`: Output format (`text`, `json`, `yaml`, `table`); default `text`
-- `--color WHEN`: Color output (`auto`, `always`, `never`); default `auto`
-- `--scan-mode MODE`: Orphaned link detection (`off`, `scoped`, `deep`); default `scoped`
-- `--max-depth N`: Maximum recursion depth for deep scan; default `10`
-- `--mode MODE`: Diagnostic mode (`fast`, `deep`); default `fast`
-- `--detailed`: Expand each issue with type, path, and suggestion
-- `--triage`: Interactively categorize orphaned symlinks
-- `--auto-ignore`: In triage, auto-ignore high-confidence categories
-- All global options
-
-`--format table` is rendered identically to `--format text`.
-
-**Subcommands**:
-```bash
-dot doctor ignore [PATH] --reason <text>     # suppress one link
-dot doctor ignore --pattern <glob> --reason <text>
-dot doctor unignore [PATH]
-dot doctor unignore --pattern <glob>
-dot doctor ignores                           # list ignored links and patterns
-```
-
-`ignore` and `unignore` accept exactly one of `PATH` or `--pattern`. An invalid
-`--scan-mode` fails with `invalid scan-mode: <value> (must be off, scoped, or deep)`.
-
-**Scan Modes**:
-
-- **off**: Skip orphaned link detection (fastest, ~50ms)
-  - Only checks managed links from manifest
-  - Use for quick health checks or in automated scripts
-
-- **scoped** (default): Scan directories containing managed links (fast, ~600ms)
-  - Limited to depth 3 to avoid deep recursion
-  - Skips common large directories (Library, node_modules, .docker, etc.)
-  - Parallel scanning using multiple CPU cores
-  - Recommended for regular health checks
-
-- **deep**: Full recursive scan of target directory (thorough, ~3-5s)
-  - Scans entire home directory up to depth 10
-  - Still skips large cache/build directories
-  - Use when investigating orphaned links from other tools
-  - Significantly slower but more comprehensive
-
-**Performance Notes**:
-
-The doctor command has been optimized for speed:
-- Parallel directory scanning using worker pools
-- DirEntry type checking (no extra syscalls for regular files)
-- Intelligent skip patterns for common large directories
-- Depth limits to prevent excessive recursion
-
-For systems with many symlinks (10,000+), use `scoped` mode for regular checks
-and `deep` mode only when investigating specific issues.
-
-**Examples**:
-```bash
-# Basic health check (scoped scan - default, fast)
-dot doctor
-
-# Quick check without orphan detection (fastest)
-dot doctor --scan-mode=off
-
-# Deep scan for comprehensive orphan detection
-dot doctor --scan-mode=deep
-
-# Expanded issue detail
-dot doctor --detailed
-
-# JSON output for scripting
+dot doctor --scan-mode off
+dot doctor --mode deep --scan-mode deep --max-depth 5 --detailed
 dot doctor --format json
-
-# Interactive triage of orphaned symlinks
-dot doctor --triage
-
-# Force color output even when piped
-dot doctor --color=always | less -R
-
-# Suppress a known orphan permanently
-dot doctor ignore ~/.bashrc --reason "managed by nix"
-dot doctor ignores
 ```
 
-**Checks Performed**:
-1. **Broken symlinks**: Links pointing to non-existent targets
-2. **Orphaned links**: Links not in manifest but pointing to package directory
-3. **Wrong links**: Links in manifest but pointing elsewhere
-4. **Manifest consistency**: Manifest matches filesystem state
-5. **Permission issues**: Files with incorrect permissions
-6. **Circular dependencies**: Circular symlink chains
+`--mode` selects the diagnostic checks. The default `fast` checks manifest
+consistency and managed links. `deep` also checks platform compatibility.
+The settings `doctor.check_manifest` and `doctor.check_broken_links` can
+disable the corresponding checks.
 
-**Example Output (healthy)**:
-```
+`--scan-mode` independently controls the search for unmanaged symlinks,
+also called orphans. An unmanaged link can be valid, for example when
+another tool created it. An unmanaged link with a missing destination is
+an error.
+
+| Scan mode | Coverage |
+| --- | --- |
+| `off` | Skip the orphan search. Managed link checks can still run. |
+| `scoped` | With tracked links, check the target root and the directories leading to those links, up to three levels deep. This is the default. |
+| `deep` | Start from the target directory. Use this to find links even when the manifest has no packages. |
+
+`doctor.check_orphaned: false` turns off the default search. An explicit
+`--scan-mode` overrides that setting. Only a deep orphan scan uses
+`--max-depth`. Zero selects the default depth of 10. Negative values are
+invalid. Both searches skip common cache and dependency directories.
+Single names such as `node_modules` apply at any depth. Paths such as
+`.local/share` apply relative to the selected target.
+`--detailed` shows the checks, coverage, skipped directories and individual
+suggestions. For doctor, `--format table` is an alias for text.
+
+A normal report for a healthy package with two links looks like this.
+
+```text
 ✓ Healthy
-  • 4 total links (4 managed, 0 broken, 0 orphaned)
+  • 2 total links (2 managed, 0 broken, 0 orphaned)
   No issues found
+Orphan scan: scoped (target root and parents of tracked links, depth 3)
 ```
 
-**Example Output (issues, `--detailed`)**:
-```
-✗ Errors detected
-============================================================
+#### Repairing a link
 
-Statistics:
-  Total links: 2
-  Managed links: 2
-  Broken links: 1
-  Orphaned links: 0
+Review the suggested command before running it. A missing managed link
+can be restored with `dot remanage` after confirming its source exists.
+If a different link or a regular file occupies the path, inspect it and
+move it aside first. When a link already points into the source repository,
+doctor checks the management plan before suggesting `dot manage` to
+register it. The suggestions quote names containing spaces and retain
+the inspected source and target.
 
-✗ Errors (1):
-
-  ✗ [broken_link] Link does not exist
-     Path: .vim/.vimrc
-     Suggestion: Run 'dot remanage dot-vim' to restore link
-
-------------------------------------------------------------
-Summary: 1 total issues
+```bash
+dot remanage 'dev box' --dir /home/user/packages --target /home/user
 ```
 
-There is no repair flag. Broken and missing links are fixed by remanaging the
-affected packages; orphaned links are resolved with `dot adopt` or suppressed
-with `dot doctor ignore`.
+#### Acknowledging links owned by other tools
 
-**Exit Codes**:
-- `0`: Healthy (no issues found)
-- `1`: Warnings detected (e.g., orphaned links)
-- `2`: Errors detected (e.g., broken links)
+```bash
+dot doctor ignore .nix-profile --reason 'managed by nix'
+dot doctor ignore --pattern 'Code/*'
+dot doctor ignores
+dot doctor unignore .nix-profile
+dot doctor unignore --pattern 'Code/*'
+dot doctor unignore --pattern 'target:*/.cargo/bin/*'
+```
+
+Pass exactly one symlink path or `--pattern`. A link path can be relative
+to the target or absolute within it. An explicit ignore records the link's
+current destination and optional reason. If the link changes, doctor shows
+the old destination and reason so you can review it again.
+
+Ordinary patterns match target-relative link names. Category rules use a
+`target:` prefix and match the resolved destination. Copy the complete
+quoted pattern from `dot doctor ignores` when removing a rule.
+`--dry-run` previews either change without saving it.
+
+#### Reviewing orphans together
+
+```bash
+dot doctor --format text --scan-mode deep --triage
+dot --dry-run --batch doctor --format text --scan-mode deep --triage --auto-ignore
+```
+
+Triage requires text output and a scoped or deep scan. Choose `c` for
+category review, `l` for one link at a time, `a` to propose rules for
+high-confidence categories, or `q` to discard your decisions. In a
+category, choose `i` to ignore the group, `r` to review its links, or
+`s` to skip it. For an uncategorized group, `i` asks for a pattern.
+
+In a link review, uppercase and lowercase actions differ.
+
+| Key | Action |
+| --- | --- |
+| `i` | Ignore this link at its current destination. |
+| `p` | Enter a custom pattern. |
+| `P` | Use the suggested destination pattern for a recognized link. |
+| `c` | Propose every rule in the recognized category. |
+| `a` | Choose a package for adoption. |
+| `A` | Choose whether to ignore, adopt or skip the remaining links in this review. |
+| `s` | Leave this link outstanding. |
+| `q` | Cancel the review. |
+
+Enter accepts the displayed default. At the final save prompt, Enter
+accepts the proposed changes. Declining or losing input before approval
+discards them, including pending adoptions. `--auto-ignore` requires
+`--triage` and still asks before saving. A dry run shows the proposed
+changes and skips the save prompt. For batch triage, supply both
+`--dry-run` and `--auto-ignore`.
+
+After a save, doctor scans again to report how many links are now ignored
+and how many remain outstanding. A preview, cancellation or skip leaves
+the unresolved findings in the health result.
+
+| Exit code | Health result |
+| --- | --- |
+| `0` | No warnings or errors in the checks performed. |
+| `1` | Warnings remain, such as unmanaged links. |
+| `2` | Errors remain, such as missing or misdirected links. |
 
 ### list
 
-Show installed package inventory with health status indicators.
-
-**Synopsis**:
 ```bash
 dot list [options]
-```
-
-**Options**:
-- `-f, --format FORMAT`: Output format (`text`, `json`, `yaml`, `table`); default `text`
-- `--sort FIELD`: Sort by field (`name`, `links`, `date`); default `name`
-- `--color WHEN`: Colorize output (`auto`, `always`, `never`); default `auto`
-- `--show-target`: Include the target directory column
-- All global options
-
-`--sort` has no single-letter shorthand.
-
-**Health Status**:
-
-Each package is automatically checked for health when listing. A package is considered healthy if all its managed symlinks exist and point to their correct targets. Health indicators:
-
-- `✓` (green checkmark): All symlinks are valid
-- `✗` (red X): Package has issues with specific type indicated (e.g., "broken links", "wrong target", "missing links")
-
-The health check is fast and only validates symlink existence and targets, without the full diagnostic scan that `doctor` performs.
-
-**Examples**:
-```bash
-# List all packages with health status
-dot list
-
-# Sort by link count
-dot list --sort links
-
-# Sort by installation date
-dot list --sort date
-
-# JSON output (includes health status)
-dot list --format json
-
-# Table format with health column
-dot list --format table
-
-# Combine sorting and format
+dot list --show-target
 dot list --sort links --format table
+dot list --sort date
+dot list --format json | jq -r '.packages[].name'
 ```
 
-**Example Output (text)**:
-```
-Packages: 2 packages in /home/user/dotfiles
+`--sort` accepts `name` for alphabetical order, `links` for the greatest
+link count first, or `date` for the newest installations first. The
+default comes from `packages.sort_by`, initially `name`. Use
+`--show-target` to include the target directory in plain text. The
+table view includes the source, target and manifest paths. Set
+`output.table_style` to `simple` for a borderless table.
 
-✓  dot-vim  (2 links)  installed just now
-✓  dot-zsh  (2 links)  installed just now
+```text
+Packages: 1 package in /home/user/packages
 
-2 healthy
-```
+✓  dev box  (2 links)  installed just now
 
-**Example Output (table)**:
-```
-Package directory: /home/user/dotfiles
-Target directory:  /home/user
-Manifest:          /home/user/.local/share/dot/manifest
-
-╭────────────────┬─────────┬───────┬───────────╮
-│     HEALTH     │ PACKAGE │ LINKS │ INSTALLED │
-├────────────────┼─────────┼───────┼───────────┤
-│ ✗ broken links │ dot-vim │ 2     │ just now  │
-│ ✓              │ dot-zsh │ 2     │ just now  │
-╰────────────────┴─────────┴───────┴───────────╯
-1 healthy, 1 unhealthy
+1 healthy
 ```
 
-Set `output.table_style: simple` in the configuration file for a borderless
-table.
+A check mark means the managed links passed validation. A cross identifies
+a problem such as a missing link, a broken destination or an unexpected
+file. For links with a recorded source path, redirecting a link to another
+file in the same package also counts as a wrong target. The report shows
+the expected and actual destinations.
 
-**Example Output (JSON)**:
-```json
-{
-  "packages": [
-    {
-      "name": "dot-vim",
-      "source": "managed",
-      "installed_at": "2026-07-27T12:25:00Z",
-      "link_count": 2,
-      "links": [
-        ".vim/.vimrc",
-        ".vim/colors/theme.vim"
-      ],
-      "target_dir": "/home/user",
-      "package_dir": "/home/user/dotfiles/dot-vim",
-      "is_healthy": false,
-      "issue_type": "missing links"
-    }
-  ]
-}
+Both `list` and `status` return a `packages` array inside a JSON or YAML
+object. Each entry includes `name`, `source`, `installed_at`, `link_count`,
+`links` and `is_healthy`. For a recovered installation with an unknown
+original date, check `recovered` before using the timestamp. Text labels
+the date as unknown. Unhealthy packages include an `issue_type` summary
+and `link_issues` with individual paths and messages. Redirected links
+include `expected` and `actual` when the source path is known.
+
+```bash
+dot list --format json | jq '.packages[] | .link_issues[]?'
 ```
 
-JSON output is an object with a `packages` array, not a bare array. Scripts
-must address it as `.packages[]`, for example
-`dot list --format json | jq -r '.packages[].name'`.
-
-**Issue Types**:
-- `broken links`: Symlinks point to non-existent targets
-- `wrong target`: Symlinks point to unexpected locations outside the package directory
-- `missing links`: Expected symlinks do not exist
-
-**Exit Codes**:
-- `0`: Success
-- `1`: Error listing packages
+Listing packages exits with `0` on success and `1` on a query error.
 
 ## Utility Commands
 
@@ -1375,11 +1280,13 @@ dot completion powershell > dot.ps1
 | 0 | Success | Operation completed successfully |
 | 1 | Error | Any failure: invalid arguments, conflicts, permissions, missing package |
 | 2 | Doctor errors | `dot doctor` only: errors detected |
-| 130 | Interrupted | A second SIGINT forced exit |
+| 130 | Interrupted | Ctrl+C canceled the command |
 
-`dot doctor` is the only command with graded exit codes: 0 healthy, 1 warnings,
-2 errors. Every other command returns 0 or 1; the specific failure is reported
-on stderr, not encoded in the exit status.
+`dot doctor` returns 0 for a healthy installation, 1 for warnings and 2 for
+errors. Other commands return 0 on success or 1 on failure and report
+the reason on stderr. A single interrupt cancels a waiting prompt and
+returns 130. During an operation, allow cleanup to finish. A second
+interrupt can force exit before rollback completes.
 
 **Usage in Scripts**:
 ```bash
@@ -1426,19 +1333,16 @@ dot -vv doctor
 
 ### Scripting Pattern
 
-Quiet mode with JSON logs:
+Keep routine messages quiet and extract errors from the diagnostic stream.
 
 ```bash
 #!/bin/bash
 
-# Run command quietly
-output=$(dot --quiet --log-json manage dot-vim 2>&1)
-
-# Parse JSON output
-if [ $? -eq 0 ]; then
+if dot --batch --quiet --log-json manage dot-vim 2>diagnostics.jsonl; then
     echo "Success"
 else
-    echo "$output" | jq '.error'
+    jq -r 'select(.level == "ERROR") | .msg' diagnostics.jsonl >&2
+    exit 1
 fi
 ```
 
@@ -1448,7 +1352,9 @@ Manage multiple packages from list:
 
 ```bash
 # From file
-cat packages.txt | xargs dot manage
+# Bash 4 or later, one package name per line
+mapfile -t packages < packages.txt
+dot manage -- "${packages[@]}"
 
 # From array
 packages=(dot-vim dot-zsh dot-tmux dot-git)
@@ -1469,12 +1375,12 @@ The only built-in aliases are `cfg` for `config` and `show`/`ls` for
 
 ```bash
 # Common aliases
-alias dm='dot manage'
-alias du='dot unmanage'
-alias dr='dot remanage'
-alias ds='dot status'
-alias dl='dot list'
-alias dd='dot doctor'
+alias dot-manage='dot manage'
+alias dot-unmanage='dot unmanage'
+alias dot-remanage='dot remanage'
+alias dot-status='dot status'
+alias dot-list='dot list'
+alias dot-doctor='dot doctor'
 
 # With default options
 alias dot-dry='dot --dry-run'
@@ -1492,4 +1398,3 @@ Add to `~/.bashrc`, `~/.zshrc`, or equivalent.
 ## Navigation
 
 **[↑ Back to Main README](../../README.md)** | [User Guide Index](index.md) | [Documentation Index](../README.md)
-

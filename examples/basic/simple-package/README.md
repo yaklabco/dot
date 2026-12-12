@@ -1,64 +1,32 @@
-# Simple Package Example
+# Vim package
 
-Minimal example demonstrating basic dot usage with a single package.
-
-## Structure
-
-```
-vim/
-└── dot-vimrc
-```
-
-## Setup
+From this directory, use a temporary home so your usual Vim configuration
+stays untouched. These Bash commands run inside a subshell.
 
 ```bash
-# View package structure
-ls -la vim/
-
-# Preview installation
-dot --dry-run manage vim
-
-# Install package
-dot manage vim
+(
+  set -eu
+  demo="$(mktemp -d)"
+  export HOME="$demo"
+  export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+  export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
+  unset DOT_CONFIG DOT_PACKAGE_DIR DOT_DIRECTORIES_PACKAGE DOT_DIRECTORIES_TARGET
+  unset DOT_DIRECTORIES_MANIFEST VIMINIT EXINIT
+  dot --dir . --target "$HOME" --dry-run manage dot-vim
+  dot --dir . --target "$HOME" manage dot-vim
+  readlink "$HOME/.vim/vimrc"
+  vim -i NONE '+call writefile([&number ? "number" : "nonumber", "tabstop=" . &tabstop], $HOME."/vim-options")' '+qa!'
+  cat "$HOME/vim-options"
+  printf 'number\ntabstop=4\n' | cmp - "$HOME/vim-options"
+  dot --dir . --target "$HOME" unmanage dot-vim
+  test ! -L "$HOME/.vim/vimrc"
+)
 ```
 
-## Expected Result
+The default layout maps `dot-vim/vimrc` to `~/.vim/vimrc`. Vim reads this
+file on normal startup and reports `number` and `tabstop=4`. A separate
+`~/.vimrc` can take precedence in a real home. A healthy link tells you the
+file exists at the intended destination. Checking the options in Vim tells
+you whether the application loaded it.
 
-The package name `vim` becomes a target subdirectory, and the `dot-` file prefix
-becomes a leading dot.
-
-```bash
-# Symlink created
-ls -la ~/vim/.vimrc
-# Output: .vimrc -> /path/to/examples/basic/simple-package/vim/dot-vimrc
-
-# Verify content
-cat ~/vim/.vimrc
-```
-
-To install to `~/.vim/` instead, rename the package directory to `dot-vim`.
-
-## Cleanup
-
-```bash
-# Remove package
-dot unmanage vim
-
-# Verify removal
-ls ~/vim/.vimrc
-# Output: ls: /home/user/vim/.vimrc: No such file or directory
-```
-
-## Key Concepts
-
-- **Package**: Directory containing configuration files (`vim/`)
-- **Package Name Mapping**: package `vim` installs under `~/vim/`; package
-  `dot-vim` installs under `~/.vim/`
-- **Dotfile Translation**: `dot-vimrc` becomes `.vimrc` in the target
-- **Symlink**: Link from target directory to package file
-- **Manage/Unmanage**: Install and remove operations
-
-## Navigation
-
-**[Back to Main README](../../../README.md)** | [Examples Index](../../README.md)
-
+[Examples](../../README.md) | [Project](../../../README.md)

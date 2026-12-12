@@ -75,11 +75,9 @@ vim/                     # Package name
 
 A **symbolic link** (symlink) is a filesystem reference that points to another file or directory. dot creates symlinks from the target directory to files in the package directory.
 
-Link types:
-- **Relative**: Links use relative paths (e.g., `../../dotfiles/vim/dot-vimrc`)
-- **Absolute**: Links use absolute paths (e.g., `/home/user/dotfiles/vim/dot-vimrc`)
-
-Default: Relative links (portable across different mount points)
+New links use a path relative to the link's parent directory by default.
+Set `symlinks.mode` to `absolute` to store the full source path.
+See [Link Mode](07-advanced.md#link-mode) for examples.
 
 ### Dotfile Translation
 
@@ -129,10 +127,9 @@ package and replaces it with a single directory symlink:
 ~/.ssh -> ~/dotfiles/dot-ssh
 ```
 
-Directory folding, meaning collapsing a fully owned directory into one
-directory-level symlink during `manage`, is not implemented. The
-`symlinks.folding` configuration key is accepted and displayed by
-`dot config list`, but it has no effect on planning or execution.
+The deprecated `symlinks.folding` setting defaults to `false`. Existing files
+can retain an explicit `true` for compatibility. The setting has no effect on
+planning or execution.
 
 ### Manifest
 

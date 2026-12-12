@@ -5,7 +5,7 @@ Technical terms and concepts used in dot documentation.
 ## A
 
 ### Absolute Link
-A symbolic link using an absolute path to its target. Example: `/home/user/.vimrc -> /home/user/dotfiles/dot-vim/dot-vimrc`. dot always creates absolute links. See also: [Link Mode](#link-mode).
+A symbolic link that stores the full path to its source, such as `/home/user/dotfiles/dot-vim/vimrc`. See [Link Mode](#link-mode).
 
 ### Adopt
 Operation that moves existing files into a package and replaces them with symlinks. Brings unmanaged files under dot management. Command: `dot adopt PACKAGE FILE...`
@@ -27,7 +27,7 @@ Cryptographic hash of package contents used for change detection in incremental 
 ## D
 
 ### Directory Folding
-Optimization that would create directory-level symlinks instead of per-file symlinks. Not implemented; the planner always creates one symlink per file. The `symlinks.folding` configuration key is accepted but has no effect, and there is no `--no-folding` flag.
+An unsupported optimization that would group links at the directory level. The planner creates one link per file. The deprecated `symlinks.folding` setting defaults to `false` and has no effect.
 
 ### Dotfile
 Configuration file with name starting with period (`.`), typically hidden by default in Unix systems. Examples: `.vimrc`, `.bashrc`, `.gitconfig`.
@@ -58,7 +58,7 @@ Operation that processes only changed packages by comparing content hashes. Sign
 ## L
 
 ### Link Mode
-Intended selector between relative and absolute symlinks, expressed as `symlinks.mode`. The key is validated and reported but is not wired to the planner; all links dot creates are absolute.
+The `symlinks.mode` setting controls whether a new link stores a [relative](#relative-link) or [absolute](#absolute-link) path. The default is `relative`.
 
 ## M
 
@@ -98,7 +98,7 @@ Type-level marker providing compile-time safety without runtime overhead. dot us
 ## R
 
 ### Relative Link
-Symbolic link using a relative path to its target. dot does not currently create relative links; see [Link Mode](#link-mode).
+A symbolic link that stores a path relative to the directory containing the link. See [Link Mode](#link-mode).
 
 ### Remanage
 Operation that updates packages efficiently using incremental detection. Processes only changed packages. Command: `dot remanage PACKAGE...`
@@ -195,9 +195,9 @@ subcommand.
 ## Configuration Terms
 
 - **Precedence**: Order in which configuration sources override each other
-- **Config File**: YAML, JSON, or TOML file containing dot configuration. The default lookup path is always `config.yaml`; JSON and TOML require `DOT_CONFIG`
-- **Repository Config**: `.config/dot/config.yaml` inside the package directory. It replaces the user config entirely rather than merging with it
-- **Environment Variable**: Shell variable named `DOT_` plus the section-qualified key with dots replaced by underscores, for example `DOT_SYMLINKS_MODE`. Only the keys bound by the loader are read
+- **Config file**. Dot discovers one of `config.yaml`, `config.yml`, `config.json` or `config.toml` per configuration directory. Use `DOT_CONFIG` to select a specific user file.
+- **Repository configuration**. A file under `.config/dot` in the selected package directory overrides individual user settings. Omitted keys keep their user values or defaults. See [Repository Configuration](repository-config.md).
+- **Environment variable**. Prefix a key with `DOT_`, uppercase it and replace periods with underscores. For example, `DOT_SYMLINKS_MODE` overrides `symlinks.mode`.
 - **Global Option**: Persistent flag accepted by all commands
 
 ## Technical Terms
